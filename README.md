@@ -57,3 +57,14 @@ Site Mover includes a standalone 75-test TDD suite that runs without a live Word
 ```bash
 php -d error_reporting=E_ALL -d display_errors=1 tests/run-tests.php
 ```
+
+## CI/CD & Automatic WordPress Releases
+
+- **CI (`.github/workflows/ci.yml`):** Runs on every push/PR to `main`. Lints all PHP files and runs the 75-test suite across PHP `7.4`, `8.1`, `8.2`, `8.3`, and `8.4`, checks `assets/js/admin.js` syntax with Node.js, and builds/verifies a clean WordPress-installable ZIP artifact (`site-mover-wp-package`).
+- **Release (`.github/workflows/release.yml`):** Automatically validates version parity across `site-mover.php` (`Version:` and `SM_VERSION`), `readme.txt` (`Stable tag:`), and `languages/site-mover.pot` (`Project-Id-Version`), runs lint & tests, builds `site-mover-<VERSION>.zip` (extracting strictly into `site-mover/`) plus its `.sha256` checksum, and publishes GitHub Release `v<VERSION>` with changelog notes extracted from `readme.txt`.
+  - Pushing a version bump to `main` or pushing a matching tag (`vX.Y.Z`) automatically creates the release if it does not exist yet.
+  - Trigger manually from **Actions → Release WordPress Plugin** with `force_rebuild: true` to rebuild and overwrite assets for an existing release.
+- **Build locally:**
+  ```bash
+  php .github/scripts/build-wp-zip.php --output-dir=dist --notes-file=dist/release-notes.md
+  ```

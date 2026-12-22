@@ -1,0 +1,164 @@
+name: Release WordPress Plugin
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Rebuild and overwrite release assets even if this version release already exists'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-site-mover
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish WordPress Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup PHP 8.3
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: zip, openssl, mbstring
+          coverage: none
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Resolve version and release status
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
+        run: |
+          set -euo pipefail
+          VERSION="$(php -r '
+            $c = file_get_contents("site-mover.php");
+            if (!preg_match("/^\\s*\\*\\s*Version:\\s*([^\\s]+)/mi", $c, $m)) { exit(1); }
+            echo trim($m[1]);
+          ')"
+          TAG="v${VERSION}"
+
+          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "$TAG" ]; then
+            echo "::error::Git tag '${REF_NAME}' does not match plugin version '${TAG}' in site-mover.php."
+            exit 1
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            EXISTS="true"
+          else
+            EXISTS="false"
+          fi
+
+          SHOULD_RELEASE="false"
+          if [ "$EXISTS" = "false" ]; then
+            SHOULD_RELEASE="true"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE_REBUILD" = "true" ]; then
+            SHOULD_RELEASE="true"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "exists=${EXISTS}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${VERSION}, tag=${TAG}, exists=${EXISTS}, should_release=${SHOULD_RELEASE}"
+
+      - name: Note skipped release
+        if: steps.meta.outputs.should_release != 'true'
+        run: |
+          {
+            echo "### Release Skipped"
+            echo "GitHub Release \`${{ steps.meta.outputs.tag }}\` already exists."
+            echo ""
+            echo "To publish a new release, bump the version in \`site-mover.php\`, \`readme.txt\`, and \`languages/site-mover.pot\`, or run this workflow manually with \`force_rebuild: true\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Lint PHP & JS and run test suite
+        if: steps.meta.outputs.should_release == 'true'
+        run: |
+          set -euo pipefail
+          find . -name '*.php' -not -path './.git/*' -print0 | xargs -0 -n1 php -l
+          node --check assets/js/admin.js
+          php -d error_reporting=E_ALL -d display_errors=1 tests/run-tests.php
+
+      - name: Build WordPress-installable ZIP & release notes
+        id: build
+        if: steps.meta.outputs.should_release == 'true'
+        run: |
+          set -euo pipefail
+          OUTPUT="$(php .github/scripts/build-wp-zip.php --output-dir=dist --notes-file=dist/release-notes.md --expected-version='${{ steps.meta.outputs.version }}')"
+          echo "$OUTPUT"
+          echo "zip_path=dist/site-mover-${{ steps.meta.outputs.version }}.zip" >> "$GITHUB_OUTPUT"
+          echo "checksum_path=dist/site-mover-${{ steps.meta.outputs.version }}.zip.sha256" >> "$GITHUB_OUTPUT"
+          SHA256="$(echo "$OUTPUT" | grep '^SHA256=' | cut -d= -f2-)"
+          FILE_COUNT="$(echo "$OUTPUT" | grep '^FILE_COUNT=' | cut -d= -f2-)"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "file_count=${FILE_COUNT}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        if: steps.meta.outputs.should_release == 'true' && steps.meta.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ZIP_PATH: ${{ steps.build.outputs.zip_path }}
+          CHECKSUM_PATH: ${{ steps.build.outputs.checksum_path }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" "$ZIP_PATH" "$CHECKSUM_PATH" \
+            --target "${{ github.sha }}" \
+            --title "Site Mover v${VERSION}" \
+            --notes-file "dist/release-notes.md"
+
+      - name: Update existing GitHub Release assets
+        if: steps.meta.outputs.should_release == 'true' && steps.meta.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ZIP_PATH: ${{ steps.build.outputs.zip_path }}
+          CHECKSUM_PATH: ${{ steps.build.outputs.checksum_path }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" "$ZIP_PATH" "$CHECKSUM_PATH" --clobber
+          gh release edit "$TAG" \
+            --title "Site Mover v${VERSION}" \
+            --notes-file "dist/release-notes.md"
+
+      - name: Write release summary
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          RELEASE_URL="$(gh release view "$TAG" --json url -q .url)"
+          {
+            echo "### Published Release: \`${TAG}\`"
+            echo "- **Release URL:** ${RELEASE_URL}"
+            echo "- **WordPress ZIP:** \`site-mover-${{ steps.meta.outputs.version }}.zip\` (${{ steps.build.outputs.file_count }} files)"
+            echo "- **Checksum file:** \`site-mover-${{ steps.meta.outputs.version }}.zip.sha256\`"
+            echo "- **SHA-256:** \`${{ steps.build.outputs.sha256 }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
