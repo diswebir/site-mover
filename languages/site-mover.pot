@@ -1,0 +1,171 @@
+# Copyright (C) 2026 Disweb
+# This file is distributed under the GPL-2.0-or-later.
+msgid ""
+msgstr ""
+"Project-Id-Version: Site Mover 7.0.0\n"
+"Report-Msgid-Bugs-To: https://github.com/diswebir/site-mover\n"
+"POT-Creation-Date: 2026-12-21 09:00+0000\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"X-Domain: site-mover\n"
+
+#: includes/class-sm-admin.php
+msgid "انتقال سایت (Site Mover)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "انتقال سایت"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "شما دسترسی لازم برای مشاهده این صفحه را ندارید."
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "Site Mover"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "مهاجرت و بازسازی تمیز وردپرس و ووکامرس بدون تخریب دیتابیس و رسانه‌های برش‌خورده"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "بخش‌های مهاجرت"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "بررسی سلامت سرور"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "استخراج تمیز (Export)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "درون‌ریزی هوشمند (Import)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "مدیریت بکاپ‌ها"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "همگام‌سازی زنده دو سایت"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "تاریخچه، زمان‌بندی و بازگردانی"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "وضعیت پیش‌نیازها و سلامت محیط سرور"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "کپی گزارش تشخیص سیستم"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "شاخص بررسی‌شده"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "مناسب"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "هشدار"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "استخراج تمیز از سایت مبدا (ویزارد ۵مرحله‌ای)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "الگوهای آماده سریع:"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "پروفایل‌های ذخیره‌شده:"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "انتخاب همه"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "هیچ‌کدام"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "رمزنگاری بسته بکاپ با AES-256-GCM (اختیاری — حداقل ۸ کاراکتر):"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "ناشناس‌سازی اطلاعات حساس مشتریان (PII Anonymizer برای محیط Staging)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "فیلتر بازه زمانی استخراج (اختیاری):"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "سیاست برخورد با رکوردهای تکراری در سایت مقصد:"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "شروع استخراج و ساخت فایل ZIP"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "بررسی بکاپ و نمایش چک‌لیست درون‌ریزی"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "گام دوم — اجرای درون‌ریزی قابلیت‌های انتخاب‌شده"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "مدیریت نسخه‌های خروجی و فایل‌های ورودی"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "اتصال امن و همگام‌سازی یک‌طرفه زنده (HMAC-SHA256)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "مقایسه هوشمند و یکسان‌سازی زنده محتوای دو سایت"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "تاریخچه مهاجرت‌ها و بازگردانی امن (Safe Rollback)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "زمان‌بندی بکاپ خودکار و تلاش مجدد همگام‌سازی (WP-Cron)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "اعلان‌های ایمیل و وب‌هوک (Slack / Webhook)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "دانلود گزارش ممیزی (JSON)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "دانلود گواهی چاپی (HTML)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "پاک‌سازی فایل‌های موقت"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "دسترسی غیرمجاز یا نشست نامعتبر است."
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "دسترسی غیرمجاز."
+msgstr ""
