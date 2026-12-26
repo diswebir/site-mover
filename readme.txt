@@ -4,7 +4,7 @@ Tags: woocommerce, migration, export, import, rebuild
 Requires at least: 6.0
 Tested up to: 6.7
 Requires PHP: 7.4
-Stable tag: 7.0.1
+Stable tag: 7.1.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -40,6 +40,12 @@ No. Site Mover uses standard WordPress and WooCommerce APIs (`wc_get_orders()`, 
 Yes. Upload the ZIP via FTP/File Manager into `wp-content/uploads/site-mover-inbox/` and select it directly inside the Import tab, or use `wp site-mover import --file=/path/to/export.zip`.
 
 == Changelog ==
+
+= 7.1.0 =
+* **Direct Backup Transfer to Destination (`SM_Backup_Transfer`):** Added authenticated, chunked (`256 KB`–`2 MB`, default `512 KB`) backup ZIP transfer over the existing HMAC-SHA256 v2 signed REST channel (`POST /wp-json/site-mover/v1/upload-backup`) delivering backups directly into the destination site's protected `uploads/site-mover-inbox/`.
+* **Integrity & Security Hardening:** Added per-chunk and full-file `SHA-256` verification, idempotent retry of the previous chunk on transient network drops, `init`/`chunk`/`finalize`/`abort` session ownership checks (bound to source host on destination and admin user transient on source), metadata-only ZIP validation (`manifest.json`, symlink, Zip Slip, and Zip Bomb guards), disk-space preflight check, collision-safe unique inbox naming (never overwrites existing backups), non-leaky server-side destination resolution (`active`, `target:<id>`, `custom`), and `sm_xfer_session_` transient cleanup in `uninstall.php`.
+* **RTL Admin Modal & WP-CLI:** Added **Send to Destination** triggers in Export Wizard Step 5 and Tab 4 Managed Archives, an accessible RTL modal (`#sm-send-backup-modal`) with destination selector, masked secret input, connection test, chunk size selector, live progress bar, cancel/abort cleanup, and `backup_sent`/`backup_received` history labels, plus `wp site-mover send_backup`.
+* **Tests:** Added 6 end-to-end and security unit tests (`test_xfer_01`–`test_xfer_06`), expanding the standalone TDD suite to 113 passing tests.
 
 = 7.0.1 =
 * **Security & Crypto Hardening:** Strengthened Anti-SSRF cloud metadata protection (`169.254.0.0/16`, `100.100.100.200`, obfuscated octal/hex/decimal/shorthand IPv4, IPv6 zone IDs, `fd00:ec2::254`, `fe80::/10`, `::ffff:0:0/96`, NAT64 `64:ff9b::/96`, backslash/userinfo bypasses, and DNS A/AAAA resolution); added `SM_Security::is_privileged_user()` to block collisions against custom privileged roles across Importer and Live Sync; bound HMAC v2 signatures to endpoint with v1 backward compatibility; validated password hashes and suppressed email/password-change emails on user sync; enforced `http`/`https` webhook schemes and recursively redacted sensitive context keys; isolated ZIP download nonce, masked `shared_secret`, added `Referrer-Policy: no-referrer` and RFC 5987 UTF-8 download headers, and hardened GitHub Actions `release.yml`.

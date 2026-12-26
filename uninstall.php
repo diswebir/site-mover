@@ -45,7 +45,9 @@ $sm_uninstall_single_site = function () {
 		$pass_like    = method_exists( $wpdb, 'esc_like' ) ? $wpdb->esc_like( '_transient_sm_export_pass_' ) . '%' : '_transient_sm_export_pass_%';
 		$pto_like     = method_exists( $wpdb, 'esc_like' ) ? $wpdb->esc_like( '_transient_timeout_sm_export_pass_' ) . '%' : '_transient_timeout_sm_export_pass_%';
 		$journal_like = method_exists( $wpdb, 'esc_like' ) ? $wpdb->esc_like( 'sm_import_journal_' ) . '%' : 'sm_import_journal_%';
-		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s", $nonce_like, $pass_like, $pto_like, $journal_like ) );
+		$xfer_like    = method_exists( $wpdb, 'esc_like' ) ? $wpdb->esc_like( '_transient_sm_xfer_session_' ) . '%' : '_transient_sm_xfer_session_%';
+		$xto_like     = method_exists( $wpdb, 'esc_like' ) ? $wpdb->esc_like( '_transient_timeout_sm_xfer_session_' ) . '%' : '_transient_timeout_sm_xfer_session_%';
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s", $nonce_like, $pass_like, $pto_like, $journal_like, $xfer_like, $xto_like ) );
 	}
 
 	if ( function_exists( 'flush_rewrite_rules' ) ) {

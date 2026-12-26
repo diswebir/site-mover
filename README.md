@@ -1,6 +1,6 @@
 # Site Mover
 
-Enterprise-grade clean migration, rebuild, and real-time one-way HMAC-SHA256 sync plugin for **WordPress** and **WooCommerce** (`v7.0.1`).
+Enterprise-grade clean migration, rebuild, and real-time one-way HMAC-SHA256 sync plugin for **WordPress** and **WooCommerce** (`v7.1.0`).
 
 - **Repository:** https://github.com/diswebir/site-mover
 - **Main plugin file:** `site-mover.php`
@@ -48,11 +48,12 @@ wp site-mover sync_ping [--allow-local=1]
 wp site-mover sync_diff [--allow-local=1]
 wp site-mover sync_push --entity=product --id=123 [--taxonomy=product_cat] [--allow-local=1]
 wp site-mover sync_retry [--allow-local=1] [--respect-backoff=1]
+wp site-mover send_backup --file=/path/to/export.zip [--target=<id>] [--remote-url=<url> --secret=<secret>] [--chunk-kb=512] [--allow-local=1] [--ssl-verify=1] [--format=json]
 ```
 
 ## Automated Tests
 
-Site Mover includes a standalone 75-test TDD suite that runs without a live WordPress database:
+Site Mover includes a standalone 113-test TDD suite that runs without a live WordPress database:
 
 ```bash
 php -d error_reporting=E_ALL -d display_errors=1 tests/run-tests.php
@@ -60,7 +61,7 @@ php -d error_reporting=E_ALL -d display_errors=1 tests/run-tests.php
 
 ## CI/CD & Automatic WordPress Releases
 
-- **CI (`.github/workflows/ci.yml`):** Runs on every push/PR to `main`. Lints all PHP files and runs the 75-test suite across PHP `7.4`, `8.1`, `8.2`, `8.3`, and `8.4`, checks `assets/js/admin.js` syntax with Node.js, and builds/verifies a clean WordPress-installable ZIP artifact (`site-mover-wp-package`).
+- **CI (`.github/workflows/ci.yml`):** Runs on every push/PR to `main`. Lints all PHP files and runs the 113-test suite across PHP `7.4`, `8.1`, `8.2`, `8.3`, and `8.4`, checks `assets/js/admin.js` syntax with Node.js, and builds/verifies a clean WordPress-installable ZIP artifact (`site-mover-wp-package`).
 - **Release (`.github/workflows/release.yml`):** Automatically validates version parity across `site-mover.php` (`Version:` and `SM_VERSION`), `readme.txt` (`Stable tag:`), and `languages/site-mover.pot` (`Project-Id-Version`), runs lint & tests, builds `site-mover-<VERSION>.zip` (extracting strictly into `site-mover/`) plus its `.sha256` checksum, and publishes GitHub Release `v<VERSION>` with changelog notes extracted from `readme.txt`.
   - Pushing a version bump to `main` or pushing a matching tag (`vX.Y.Z`) automatically creates the release if it does not exist yet.
   - Trigger manually from **Actions → Release WordPress Plugin** with `force_rebuild: true` to rebuild and overwrite assets for an existing release.

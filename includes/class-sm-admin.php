@@ -54,6 +54,9 @@ class SM_Admin {
 		add_action( 'wp_ajax_sm_run_scheduled_export_now', array( $this, 'ajax_run_scheduled_export_now' ) );
 		add_action( 'wp_ajax_sm_save_notification_settings', array( $this, 'ajax_save_notification_settings' ) );
 		add_action( 'wp_ajax_sm_test_notification', array( $this, 'ajax_test_notification' ) );
+		add_action( 'wp_ajax_sm_send_backup_step', array( $this, 'ajax_send_backup_step' ) );
+		add_action( 'wp_ajax_sm_ping_send_target', array( $this, 'ajax_ping_send_target' ) );
+		add_action( 'wp_ajax_sm_get_send_targets', array( $this, 'ajax_get_send_targets' ) );
 	}
 
 	public function register_menu() {
@@ -75,9 +78,10 @@ class SM_Admin {
 		wp_enqueue_style( 'sm-admin-css', SM_PLUGIN_URL . 'assets/css/admin.css', array(), SM_VERSION );
 		wp_enqueue_script( 'sm-admin-js', SM_PLUGIN_URL . 'assets/js/admin.js', array(), SM_VERSION, true );
 		wp_localize_script( 'sm-admin-js', 'SM_Ajax', array(
-			'ajax_url' => admin_url( 'admin-ajax.php' ),
-			'nonce'    => wp_create_nonce( 'sm_admin_nonce' ),
-			'profiles' => array_values( SM_Profiles::get_all() ),
+			'ajax_url'     => admin_url( 'admin-ajax.php' ),
+			'nonce'        => wp_create_nonce( 'sm_admin_nonce' ),
+			'profiles'     => array_values( SM_Profiles::get_all() ),
+			'send_targets' => SM_Backup_Transfer::get_ui_target_options(),
 		) );
 	}
 
@@ -1159,6 +1163,87 @@ class SM_Admin {
 				<pre class="sm-log-output" id="sm-log-output"><?php echo esc_html__( 'آماده اجرای عملیات...', 'site-mover' ); ?></pre>
 			</section>
 			<div id="sm-toast-stack" class="sm-toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+			<!-- SEND BACKUP TO DESTINATION MODAL -->
+			<div id="sm-send-backup-modal" class="sm-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sm-send-modal-title" style="display:none;">
+				<div class="sm-modal">
+					<div class="sm-modal-head">
+						<div>
+							<h3 id="sm-send-modal-title"><?php echo esc_html__( 'ارسال مستقیم بکاپ به سایت مقصد', 'site-mover' ); ?></h3>
+							<p class="sm-modal-sub"><?php echo esc_html__( 'فایل بکاپ در قطعات رمزنگاری‌شده با امضای HMAC-SHA256 و کنترل SHA-256 به پوشه Inbox سایت مقصد ارسال می‌شود.', 'site-mover' ); ?></p>
+						</div>
+						<button type="button" class="sm-modal-close" id="sm-btn-x-send-modal" aria-label="<?php echo esc_attr__( 'بستن', 'site-mover' ); ?>">×</button>
+					</div>
+
+					<div class="sm-modal-body">
+						<div class="sm-send-file-bar">
+							<span class="sm-badge sm-badge-core" id="sm-send-file-scope">ZIP</span>
+							<code id="sm-send-file-name" dir="ltr"></code>
+							<span class="sm-badge" id="sm-send-file-size" style="margin-right:auto;font-variant-numeric:tabular-nums;"></span>
+						</div>
+
+						<div class="sm-subpanel" style="margin-top:12px;">
+							<label class="sm-label" for="sm-send-target-select"><?php echo esc_html__( 'انتخاب سایت مقصد:', 'site-mover' ); ?></label>
+							<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+								<select id="sm-send-target-select" style="flex:1;min-width:220px;">
+									<option value="custom"><?php echo esc_html__( '— وارد کردن دستی آدرس و کلید مشترک —', 'site-mover' ); ?></option>
+								</select>
+								<button type="button" class="sm-btn sm-btn-secondary sm-btn-sm" id="sm-btn-ping-send-target"><?php echo esc_html__( 'تست اتصال', 'site-mover' ); ?></button>
+							</div>
+
+							<div id="sm-send-custom-fields" style="margin-top:12px;display:flex;flex-direction:column;gap:10px;">
+								<div>
+									<label class="sm-label-sub" for="sm-send-remote-url"><?php echo esc_html__( 'آدرس سایت مقصد (Destination URL):', 'site-mover' ); ?></label>
+									<input type="text" inputmode="url" id="sm-send-remote-url" class="sm-input" dir="ltr" placeholder="https://new-site.com" />
+								</div>
+								<div>
+									<label class="sm-label-sub" for="sm-send-secret"><?php echo esc_html__( 'کلید مشترک امنیتی (Shared Secret — حداقل ۲۴ کاراکتر):', 'site-mover' ); ?></label>
+									<div style="display:flex;gap:8px;flex-wrap:wrap;">
+										<input type="password" id="sm-send-secret" class="sm-input" dir="ltr" autocomplete="new-password" style="flex:1;min-width:200px;font-family:monospace;font-size:12.5px;" placeholder="کلید مشترک تنظیم‌شده روی سایت مقصد" />
+										<button type="button" class="sm-btn sm-btn-secondary sm-btn-sm" id="sm-btn-toggle-send-secret"><?php echo esc_html__( 'نمایش', 'site-mover' ); ?></button>
+									</div>
+								</div>
+								<div class="sm-checklist-grid">
+									<label class="sm-checkbox">
+										<input type="checkbox" id="sm-send-ssl-verify" checked />
+										<span><?php echo esc_html__( 'اعتبارسنجی گواهی SSL مقصد', 'site-mover' ); ?></span>
+									</label>
+									<label class="sm-checkbox">
+										<input type="checkbox" id="sm-send-allow-local" />
+										<span><?php echo esc_html__( 'اجازه به سرورهای محلی / Staging (دور زدن SSRF)', 'site-mover' ); ?></span>
+									</label>
+								</div>
+							</div>
+						</div>
+
+						<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:12px;">
+							<div>
+								<label class="sm-label-sub" for="sm-send-chunk-size"><?php echo esc_html__( 'اندازه هر قطعه ارسال (مناسب با محدودیت هاست مقصد):', 'site-mover' ); ?></label>
+								<select id="sm-send-chunk-size">
+									<option value="262144"><?php echo esc_html__( '۲۵۶ کیلوبایت (هاست اشتراکی / WAF محدود)', 'site-mover' ); ?></option>
+									<option value="524288" selected><?php echo esc_html__( '۵۱۲ کیلوبایت (پیشنهادی استاندارد)', 'site-mover' ); ?></option>
+									<option value="1048576"><?php echo esc_html__( '۱ مگابایت (سرور VPS)', 'site-mover' ); ?></option>
+									<option value="2097152"><?php echo esc_html__( '۲ مگابایت (سرور اختصاصی / شبکه داخلی)', 'site-mover' ); ?></option>
+								</select>
+							</div>
+						</div>
+
+						<p class="sm-send-hint"><?php echo esc_html__( 'توجه: سایت مقصد باید در تب «همگام‌سازی زنده دو سایت» روی حالت «سایت مقصد (Destination)» تنظیم شده باشد. پس از اتمام ارسال، فایل در بخش «مدیریت بکاپ‌ها / Inbox» سایت مقصد آماده بازرسی و درون‌ریزی است.', 'site-mover' ); ?></p>
+
+						<div id="sm-send-status-wrap" style="display:none;margin-top:12px;">
+							<div id="sm-send-status-banner" class="sm-banner" role="status" aria-live="polite" style="margin-bottom:8px;"></div>
+							<div class="sm-progress" style="margin:0;"><div class="sm-progress-bar" id="sm-send-progress-bar"></div></div>
+							<div id="sm-send-status-text" style="margin-top:6px;font-size:12.5px;color:#475569;font-variant-numeric:tabular-nums;"></div>
+						</div>
+					</div>
+
+					<div class="sm-modal-foot">
+						<button type="button" class="sm-btn sm-btn-primary" id="sm-btn-start-send-backup"><?php echo esc_html__( 'شروع ارسال بکاپ', 'site-mover' ); ?></button>
+						<button type="button" class="sm-btn sm-btn-danger" id="sm-btn-cancel-send-backup" style="display:none;"><?php echo esc_html__( 'توقف ارسال', 'site-mover' ); ?></button>
+						<button type="button" class="sm-btn sm-btn-secondary" id="sm-btn-close-send-modal" style="margin-right:auto;"><?php echo esc_html__( 'بستن', 'site-mover' ); ?></button>
+					</div>
+				</div>
+			</div>
 		</div>
 		<?php
 	}
@@ -2056,5 +2141,176 @@ class SM_Admin {
 			$parts[] = 'وب‌هوک';
 		}
 		wp_send_json_success( array( 'message' => 'اعلان آزمایشی با موفقیت ارسال شد (' . implode( ' و ', $parts ) . ').' ) );
+	}
+
+	public function ajax_get_send_targets() {
+		if ( ! SM_Security::verify_admin_request( 'sm_admin_nonce', 'nonce', true ) ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'دسترسی غیرمجاز.', 'site-mover' ) ), 403 );
+		}
+		wp_send_json_success( array( 'targets' => SM_Backup_Transfer::get_ui_target_options() ) );
+	}
+
+	public function ajax_ping_send_target() {
+		if ( ! SM_Security::verify_admin_request( 'sm_admin_nonce', 'nonce', true ) ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'دسترسی غیرمجاز.', 'site-mover' ) ), 403 );
+		}
+		$target_ref = isset( $_POST['target_ref'] ) ? sanitize_text_field( wp_unslash( $_POST['target_ref'] ) ) : 'custom';
+		$resolved   = SM_Backup_Transfer::resolve_destination_settings( $target_ref, array(
+			'remote_url'       => isset( $_POST['remote_url'] ) ? wp_unslash( $_POST['remote_url'] ) : '',
+			'shared_secret'    => isset( $_POST['shared_secret'] ) ? wp_unslash( $_POST['shared_secret'] ) : '',
+			'ssl_verify'       => ! empty( $_POST['ssl_verify'] ),
+			'allow_local_sync' => ! empty( $_POST['allow_local_sync'] ),
+		) );
+		if ( empty( $resolved['success'] ) ) {
+			wp_send_json_error( $resolved );
+		}
+		try {
+			$engine = new SM_Sync_Engine();
+			$res    = $engine->send_signed_request(
+				'/ping',
+				array( 'ping' => true, 'from' => site_url() ),
+				$resolved['settings'],
+				'ping',
+				$resolved['settings']['remote_url']
+			);
+			if ( empty( $res['success'] ) ) {
+				wp_send_json_error( $res );
+			}
+			wp_send_json_success( $res );
+		} catch ( Throwable $e ) {
+			wp_send_json_error( array( 'message' => 'خطا در تست اتصال: ' . $e->getMessage() ) );
+		}
+	}
+
+	public function ajax_send_backup_step() {
+		if ( ! SM_Security::verify_admin_request( 'sm_admin_nonce', 'nonce', true ) ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'دسترسی غیرمجاز یا نشست نامعتبر است.', 'site-mover' ) ), 403 );
+		}
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 0 );
+		}
+
+		$phase      = isset( $_POST['phase'] ) ? sanitize_key( wp_unslash( $_POST['phase'] ) ) : 'init';
+		$session_id = isset( $_POST['session_id'] ) ? sanitize_key( wp_unslash( $_POST['session_id'] ) ) : '';
+		$cur_uid    = function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
+
+		if ( 'init' === $phase ) {
+			$scope    = isset( $_POST['scope'] ) ? sanitize_key( wp_unslash( $_POST['scope'] ) ) : 'export';
+			$job      = isset( $_POST['job'] ) ? sanitize_key( wp_unslash( $_POST['job'] ) ) : '';
+			$raw_file = isset( $_POST['file'] ) ? (string) wp_unslash( $_POST['file'] ) : '';
+			$src      = SM_Backup_Transfer::resolve_source_archive_path( $scope, $job, $raw_file );
+			if ( empty( $src['success'] ) ) {
+				wp_send_json_error( $src, 404 );
+			}
+
+			$target_ref = isset( $_POST['target_ref'] ) ? sanitize_text_field( wp_unslash( $_POST['target_ref'] ) ) : 'custom';
+			$resolved   = SM_Backup_Transfer::resolve_destination_settings( $target_ref, array(
+				'remote_url'       => isset( $_POST['remote_url'] ) ? wp_unslash( $_POST['remote_url'] ) : '',
+				'shared_secret'    => isset( $_POST['shared_secret'] ) ? wp_unslash( $_POST['shared_secret'] ) : '',
+				'ssl_verify'       => ! empty( $_POST['ssl_verify'] ),
+				'allow_local_sync' => ! empty( $_POST['allow_local_sync'] ),
+			) );
+			if ( empty( $resolved['success'] ) ) {
+				wp_send_json_error( $resolved, 400 );
+			}
+
+			$chunk_bytes = isset( $_POST['chunk_size'] ) ? (int) $_POST['chunk_size'] : SM_Backup_Transfer::DEFAULT_CHUNK_BYTES;
+			try {
+				$init = SM_Backup_Transfer::start_remote_transfer( $src['path'], $resolved['settings'], $chunk_bytes, $src['filename'] );
+			} catch ( Throwable $e ) {
+				wp_send_json_error( array( 'message' => 'خطا در شروع ارسال بکاپ: ' . $e->getMessage() ) );
+			}
+			if ( empty( $init['success'] ) ) {
+				wp_send_json_error( $init );
+			}
+
+			$new_sid = 's_' . SM_Crypto::secure_random_hex( 12 );
+			SM_Backup_Transfer::save_session( $new_sid, array(
+				'user_id'            => $cur_uid,
+				'zip_path'           => $src['path'],
+				'filename'           => $init['filename'],
+				'file_size'          => (int) $init['file_size'],
+				'file_sha256'        => (string) $init['file_sha256'],
+				'chunk_size'         => (int) $init['chunk_size'],
+				'total_chunks'       => (int) $init['total_chunks'],
+				'remote_transfer_id' => (string) $init['transfer_id'],
+				'dest_settings'      => $resolved['settings'],
+				'started_at'         => microtime( true ),
+			) );
+
+			wp_send_json_success( array(
+				'session_id'   => $new_sid,
+				'filename'     => $init['filename'],
+				'file_size'    => (int) $init['file_size'],
+				'chunk_size'   => (int) $init['chunk_size'],
+				'total_chunks' => (int) $init['total_chunks'],
+				'destination'  => $init['destination'],
+				'progress'     => 3,
+				'message'      => $init['message'],
+			) );
+		}
+
+		if ( '' === $session_id ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'شناسه نشست ارسال نامعتبر است.', 'site-mover' ) ), 400 );
+		}
+		$session = SM_Backup_Transfer::load_session( $session_id );
+		if ( ! is_array( $session ) ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'نشست ارسال یافت نشد یا منقضی شده است.', 'site-mover' ) ), 404 );
+		}
+		if ( $cur_uid > 0 && isset( $session['user_id'] ) && (int) $session['user_id'] !== $cur_uid ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'دسترسی به این نشست ارسال مجاز نیست.', 'site-mover' ) ), 403 );
+		}
+
+		if ( 'chunk' === $phase ) {
+			$chunk_index = isset( $_POST['chunk_index'] ) ? (int) $_POST['chunk_index'] : -1;
+			try {
+				$res = SM_Backup_Transfer::send_remote_chunk(
+					$session['zip_path'],
+					$session['remote_transfer_id'],
+					$chunk_index,
+					(int) $session['chunk_size'],
+					(int) $session['total_chunks'],
+					(int) $session['file_size'],
+					$session['dest_settings']
+				);
+			} catch ( Throwable $e ) {
+				wp_send_json_error( array( 'message' => 'خطا در ارسال قطعه: ' . $e->getMessage() ) );
+			}
+			if ( empty( $res['success'] ) ) {
+				wp_send_json_error( $res );
+			}
+			wp_send_json_success( $res );
+		}
+
+		if ( 'finalize' === $phase ) {
+			$dur = ! empty( $session['started_at'] ) ? ( microtime( true ) - (float) $session['started_at'] ) : 0;
+			try {
+				$res = SM_Backup_Transfer::finalize_remote_transfer(
+					$session['remote_transfer_id'],
+					$session['filename'],
+					(int) $session['file_size'],
+					$session['dest_settings'],
+					$dur
+				);
+			} catch ( Throwable $e ) {
+				$res = array( 'success' => false, 'message' => 'خطا در نهایی‌سازی ارسال بکاپ: ' . $e->getMessage() );
+			}
+			if ( empty( $res['success'] ) ) {
+				SM_Backup_Transfer::abort_remote_transfer( $session['remote_transfer_id'], $session['dest_settings'] );
+				SM_Backup_Transfer::delete_session( $session_id );
+				wp_send_json_error( $res );
+			}
+			SM_Backup_Transfer::delete_session( $session_id );
+			wp_send_json_success( $res );
+		}
+
+		if ( 'abort' === $phase ) {
+			SM_Backup_Transfer::abort_remote_transfer( $session['remote_transfer_id'], $session['dest_settings'] );
+			SM_Backup_Transfer::delete_session( $session_id );
+			SM_Sync_Engine::record_log( 'push', 'backup', (string) $session['filename'], 'skipped', 'ارسال بکاپ توسط مدیر لغو شد.' );
+			wp_send_json_success( array( 'message' => esc_html__( 'ارسال بکاپ لغو و فایل موقت در سایت مقصد پاک‌سازی شد.', 'site-mover' ) ) );
+		}
+
+		wp_send_json_error( array( 'message' => esc_html__( 'مرحله ارسال نامعتبر است.', 'site-mover' ) ), 400 );
 	}
 }

@@ -10,7 +10,7 @@ $results = $suite->run_all();
 $passed  = 0;
 $failed  = 0;
 
-echo '=== Site Mover v' . ( defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1' ) . ' TDD Test Suite (' . count( $results ) . " Tests) ===\n";
+echo '=== Site Mover v' . ( defined( 'SM_VERSION' ) ? SM_VERSION : '7.1.0' ) . ' TDD Test Suite (' . count( $results ) . " Tests) ===\n";
 foreach ( $results as $name => $info ) {
 	if ( 'PASS' === $info['status'] ) {
 		$passed++;

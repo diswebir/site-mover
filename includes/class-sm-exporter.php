@@ -1701,7 +1701,7 @@ class SM_Exporter {
 
 			$manifest = array(
 				'schema_version'    => '7.0.0',
-				'plugin_version'    => defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1',
+				'plugin_version'    => defined( 'SM_VERSION' ) ? SM_VERSION : '7.1.0',
 				'generated_at'      => gmdate( 'Y-m-d H:i:s' ) . ' UTC',
 				'source_site'       => site_url(),
 				'encrypted'         => $is_enc,

@@ -1527,11 +1527,11 @@ class SM_TDD_TestSuite {
 		$pot       = file_get_contents( $root . '/languages/site-mover.pot' );
 		$uninstall = file_get_contents( $root . '/uninstall.php' );
 
-		$this->assertTrue( strpos( $main_php, "define( 'SM_VERSION', '7.0.1' );" ) !== false, 'SM_VERSION must be 7.0.1' );
-		$this->assertTrue( strpos( $main_php, 'Version:           7.0.1' ) !== false, 'Plugin header Version must be 7.0.1' );
-		$this->assertTrue( strpos( $readme, 'Stable tag: 7.0.1' ) !== false, 'readme.txt Stable tag must be 7.0.1' );
-		$this->assertTrue( strpos( $readme, '= 7.0.1 =' ) !== false, 'readme.txt changelog must include 7.0.1 section' );
-		$this->assertTrue( strpos( $pot, 'Site Mover 7.0.1' ) !== false, '.pot version must be 7.0.1' );
+		$this->assertTrue( strpos( $main_php, "define( 'SM_VERSION', '7.1.0' );" ) !== false, 'SM_VERSION must be 7.1.0' );
+		$this->assertTrue( strpos( $main_php, 'Version:           7.1.0' ) !== false, 'Plugin header Version must be 7.1.0' );
+		$this->assertTrue( strpos( $readme, 'Stable tag: 7.1.0' ) !== false, 'readme.txt Stable tag must be 7.1.0' );
+		$this->assertTrue( strpos( $readme, '= 7.1.0 =' ) !== false, 'readme.txt changelog must include 7.1.0 section' );
+		$this->assertTrue( strpos( $pot, 'Site Mover 7.1.0' ) !== false, '.pot version must be 7.1.0' );
 		foreach ( array( 'sm_migration_history', 'sm_import_journals', 'sm_import_journal_', 'sm_saved_profiles', 'sm_sync_targets', 'sm_schedule_settings', 'sm_notification_settings' ) as $opt ) {
 			$this->assertTrue( strpos( $uninstall, $opt ) !== false, 'uninstall.php must clean up option: ' . $opt );
 		}
@@ -2345,6 +2345,361 @@ class SM_TDD_TestSuite {
 		$this->assertTrue( strpos( $js, 'sec.truncated' ) !== false, 'Live Diff accordion must warn on truncated sections' );
 		$this->assertTrue( strpos( $js, 'validateWizardStep(4)' ) !== false, 'exportForm submit must re-run validateWizardStep(4)' );
 		$this->assertFalse( strpos( $js, '+ err.message +' ) !== false, 'admin.js must never contain literal + err.message +' );
+	}
+
+	// =========================================================================
+	// CHUNKED BACKUP TRANSFER TO DESTINATION TESTS (XFER-01 .. XFER-06)
+	// =========================================================================
+
+	private function make_temp_backup_zip( $filename, $extra_bytes = 0 ) {
+		$dir = SM_Security::prepare_protected_workspace( 'export_xfertest_' . substr( md5( $filename . microtime( true ) ), 0, 8 ) );
+		$zip_path = $dir . '/' . $filename;
+		$zip = new ZipArchive();
+		$zip->open( $zip_path, ZipArchive::CREATE | ZipArchive::OVERWRITE );
+		$payload = '{"test":"ok"}';
+		$zip->addFromString( 'data/users.json', $payload );
+		$checksums = array( 'data/users.json' => hash( 'sha256', $payload ) );
+		if ( $extra_bytes > 0 ) {
+			$bin = random_bytes( $extra_bytes );
+			$zip->addFromString( 'uploads/2026/01/blob.bin', $bin );
+			$checksums['uploads/2026/01/blob.bin'] = hash( 'sha256', $bin );
+		}
+		$manifest = array(
+			'schema_version' => '7.0.0',
+			'plugin_version' => defined( 'SM_VERSION' ) ? SM_VERSION : '7.1.0',
+			'generated_at'   => gmdate( 'Y-m-d H:i:s' ) . ' UTC',
+			'source_site'    => 'https://source.example.com',
+			'counts'         => array( 'users' => 1 ),
+			'checksums'      => $checksums,
+		);
+		$zip->addFromString( 'manifest.json', SM_Security::safe_json_encode( $manifest ) );
+		$zip->close();
+		return array( 'dir' => $dir, 'path' => $zip_path, 'job' => basename( $dir ), 'filename' => $filename );
+	}
+
+	public function test_xfer_01_end_to_end_chunked_backup_transfer_and_inspect() {
+		SM_Mock_State::reset( 'https://dest.example.com' );
+		$secret = SM_Sync_Engine::generate_shared_secret();
+		SM_Sync_Engine::save_settings( array(
+			'mode'               => 'destination',
+			'shared_secret'      => $secret,
+			'allowed_source_url' => 'https://source.example.com',
+		) );
+
+		// Build a valid ~160 KB Site Mover ZIP so MIN_CHUNK_BYTES (64 KB) produces 3 real chunks.
+		$src_zip = $this->make_temp_backup_zip( 'site-mover-export-xfer-2026.zip', 160000 );
+		$src_sha = SM_Security::file_sha256( $src_zip['path'] );
+
+		$engine = new SM_Sync_Engine();
+		SM_Mock_State::$http_handler = function ( $url, $args ) use ( $engine ) {
+			if ( false === strpos( $url, '/wp-json/site-mover/v1/upload-backup' ) ) {
+				return array( 'response' => array( 'code' => 404 ), 'body' => '{}' );
+			}
+			$req  = new WP_REST_Request( $args['headers'], $args['body'] );
+			$resp = $engine->rest_handle_upload_backup( $req );
+			return array(
+				'response' => array( 'code' => (int) $resp->status ),
+				'body'     => SM_Security::safe_json_encode( $resp->data ),
+			);
+		};
+
+		SM_Mock_State::$site_url = 'https://source.example.com';
+		$progress_ticks = array();
+		$res = SM_Backup_Transfer::push_backup_file(
+			$src_zip['path'],
+			array(
+				'remote_url'       => 'https://dest.example.com',
+				'shared_secret'    => $secret,
+				'ssl_verify'       => true,
+				'allow_local_sync' => true,
+				'timeout'          => 30,
+			),
+			SM_Backup_Transfer::MIN_CHUNK_BYTES,
+			function ( $done, $total ) use ( &$progress_ticks ) {
+				$progress_ticks[] = $done . '/' . $total;
+			}
+		);
+
+		$this->assertTrue( ! empty( $res['success'] ), 'End-to-end chunked transfer must succeed: ' . ( isset( $res['message'] ) ? $res['message'] : '' ) );
+		$this->assertEquals( 3, count( $progress_ticks ), '160 KB archive at 64 KB chunks must transfer in 3 chunks' );
+		$this->assertEquals( 'site-mover-export-xfer-2026.zip', $res['saved_filename'], 'Unused filename should be preserved inside destination inbox' );
+
+		$inbox_file = SM_Mock_State::$upload_basedir . '/site-mover-inbox/' . $res['saved_filename'];
+		$this->assertTrue( is_file( $inbox_file ), 'Received backup must be stored in uploads/site-mover-inbox/' );
+		$this->assertEquals( $src_sha, SM_Security::file_sha256( $inbox_file ), 'Received ZIP SHA-256 must match source ZIP exactly' );
+
+		$importer = new SM_Importer();
+		$insp = $importer->inspect_zip_bundle( $inbox_file );
+		$this->assertTrue( ! empty( $insp['success'] ), 'Received ZIP must pass SM_Importer::inspect_zip_bundle()' );
+		if ( ! empty( $insp['job_id'] ) ) {
+			SM_Security::cleanup_directory( SM_Security::prepare_protected_workspace( $insp['job_id'] ) );
+		}
+
+		// Intermediate chunks must NOT flood the 50-entry sync activity log.
+		$logs = SM_Sync_Engine::get_logs();
+		$this->assertTrue( count( $logs ) <= 4, 'Chunk uploads must not flood sm_sync_log (got ' . count( $logs ) . ' entries)' );
+
+		$history_types = array_column( SM_Rollback::get_history( 20 ), 'type' );
+		$this->assertTrue( in_array( 'backup_sent', $history_types, true ) && in_array( 'backup_received', $history_types, true ), 'History must record both backup_sent and backup_received' );
+
+		SM_Security::cleanup_directory( $src_zip['dir'] );
+	}
+
+	public function test_xfer_02_idempotent_chunk_retry_and_collision_rename() {
+		SM_Mock_State::reset( 'https://dest.example.com' );
+		$src_zip = $this->make_temp_backup_zip( 'dup-backup.zip', 100000 );
+		$raw_all = file_get_contents( $src_zip['path'] );
+		$size    = strlen( $raw_all );
+		$chunk_sz = SM_Backup_Transfer::MIN_CHUNK_BYTES;
+		$chunks  = (int) ceil( $size / $chunk_sz );
+		$sha_all = hash( 'sha256', $raw_all );
+
+		$inbox = SM_Mock_State::$upload_basedir . '/site-mover-inbox';
+		wp_mkdir_p( $inbox );
+		file_put_contents( $inbox . '/dup-backup.zip', 'existing-backup' );
+
+		$init = SM_Backup_Transfer::handle_incoming_action( array(
+			'action'       => 'init',
+			'source_site'  => 'https://source.example.com',
+			'filename'     => 'dup-backup.zip',
+			'file_size'    => $size,
+			'chunk_size'   => $chunk_sz,
+			'total_chunks' => $chunks,
+			'file_sha256'  => $sha_all,
+		), 'https://source.example.com' );
+		$this->assertTrue( ! empty( $init['success'] ), 'Init must succeed' );
+		$tid = $init['transfer_id'];
+
+		$c0 = substr( $raw_all, 0, $chunk_sz );
+		$r0 = SM_Backup_Transfer::handle_incoming_action( array(
+			'action'       => 'chunk',
+			'transfer_id'  => $tid,
+			'chunk_index'  => 0,
+			'chunk_sha256' => hash( 'sha256', $c0 ),
+			'chunk_data'   => base64_encode( $c0 ),
+		), 'https://source.example.com' );
+		$this->assertTrue( ! empty( $r0['success'] ), 'Chunk 0 must succeed' );
+
+		// Retry chunk 0 with identical SHA-256 -> must succeed idempotently without double-appending!
+		$r0_dup = SM_Backup_Transfer::handle_incoming_action( array(
+			'action'       => 'chunk',
+			'transfer_id'  => $tid,
+			'chunk_index'  => 0,
+			'chunk_sha256' => hash( 'sha256', $c0 ),
+			'chunk_data'   => base64_encode( $c0 ),
+		), 'https://source.example.com' );
+		$this->assertTrue( ! empty( $r0_dup['success'] ) && ! empty( $r0_dup['duplicate'] ), 'Retrying previous chunk must be accepted idempotently' );
+		$this->assertEquals( strlen( $c0 ), (int) $r0_dup['bytes_received'], 'Idempotent retry must not double-count bytes_received' );
+
+		for ( $i = 1; $i < $chunks; $i++ ) {
+			$ci = substr( $raw_all, $i * $chunk_sz, $chunk_sz );
+			$ri = SM_Backup_Transfer::handle_incoming_action( array(
+				'action'       => 'chunk',
+				'transfer_id'  => $tid,
+				'chunk_index'  => $i,
+				'chunk_sha256' => hash( 'sha256', $ci ),
+				'chunk_data'   => base64_encode( $ci ),
+			), 'https://source.example.com' );
+			$this->assertTrue( ! empty( $ri['success'] ), 'Subsequent chunk ' . $i . ' must succeed' );
+		}
+
+		$fin = SM_Backup_Transfer::handle_incoming_action( array(
+			'action'      => 'finalize',
+			'transfer_id' => $tid,
+		), 'https://source.example.com' );
+		$this->assertTrue( ! empty( $fin['success'] ), 'Finalize must succeed' );
+		$this->assertTrue( $fin['saved_filename'] !== 'dup-backup.zip', 'Collision must produce a unique non-overwriting filename' );
+		$this->assertEquals( 'existing-backup', file_get_contents( $inbox . '/dup-backup.zip' ), 'Existing inbox backup must remain untouched' );
+		$this->assertEquals( $sha_all, SM_Security::file_sha256( $inbox . '/' . $fin['saved_filename'] ), 'Renamed backup SHA-256 must match source' );
+
+		SM_Security::cleanup_directory( $src_zip['dir'] );
+	}
+
+	public function test_xfer_03_auth_mode_and_source_host_guards() {
+		SM_Mock_State::reset( 'https://dest.example.com' );
+		$secret = SM_Sync_Engine::generate_shared_secret();
+		$engine = new SM_Sync_Engine();
+
+		// 1. Disabled mode rejects /upload-backup with 403.
+		SM_Sync_Engine::save_settings( array( 'mode' => 'disabled', 'shared_secret' => $secret ) );
+		$body = SM_Security::safe_json_encode( array( 'action' => 'init', 'source_site' => 'https://src.example.com' ) );
+		$ts   = time();
+		$non  = substr( SM_Sync_Engine::generate_shared_secret(), 0, 32 );
+		$sig2 = SM_Sync_Engine::compute_signature_v2( $ts, $non, '/upload-backup', 'src.example.com', $body, $secret );
+		$req  = new WP_REST_Request( array(
+			'X-SM-Timestamp'    => (string) $ts,
+			'X-SM-Nonce'        => $non,
+			'X-SM-Signature-V2' => $sig2,
+			'X-SM-Source'       => 'https://src.example.com',
+		), $body );
+		$resp = $engine->rest_handle_upload_backup( $req );
+		$this->assertEquals( 403, (int) $resp->status, 'Disabled mode must reject /upload-backup with 403' );
+
+		// 2. Invalid HMAC signature rejects with 401.
+		SM_Sync_Engine::save_settings( array( 'mode' => 'destination', 'shared_secret' => $secret ) );
+		$bad_req = new WP_REST_Request( array(
+			'X-SM-Timestamp'    => (string) $ts,
+			'X-SM-Nonce'        => substr( SM_Sync_Engine::generate_shared_secret(), 0, 32 ),
+			'X-SM-Signature-V2' => str_repeat( '0', 64 ),
+			'X-SM-Source'       => 'https://src.example.com',
+		), $body );
+		$bad_resp = $engine->rest_handle_upload_backup( $bad_req );
+		$this->assertEquals( 401, (int) $bad_resp->status, 'Invalid signature must reject /upload-backup with 401' );
+
+		// 3. Different source host cannot hijack an active transfer session.
+		$src_zip = $this->make_temp_backup_zip( 'owner-check.zip', 100 );
+		$raw     = file_get_contents( $src_zip['path'] );
+		$init    = SM_Backup_Transfer::handle_incoming_action( array(
+			'action'       => 'init',
+			'source_site'  => 'https://owner.example.com',
+			'filename'     => 'owner-check.zip',
+			'file_size'    => strlen( $raw ),
+			'chunk_size'   => SM_Backup_Transfer::MIN_CHUNK_BYTES,
+			'total_chunks' => 1,
+			'file_sha256'  => hash( 'sha256', $raw ),
+		), 'https://owner.example.com' );
+		$tid = $init['transfer_id'];
+		$hijack = SM_Backup_Transfer::handle_incoming_action( array(
+			'action'       => 'chunk',
+			'transfer_id'  => $tid,
+			'chunk_index'  => 0,
+			'chunk_sha256' => hash( 'sha256', $raw ),
+			'chunk_data'   => base64_encode( $raw ),
+		), 'https://evil.example.com' );
+		$this->assertEquals( 403, (int) $hijack['code'], 'Different source host must be rejected with 403' );
+		$hijack_abort = SM_Backup_Transfer::handle_incoming_action( array(
+			'action'      => 'abort',
+			'transfer_id' => $tid,
+		), 'https://evil.example.com' );
+		$this->assertEquals( 403, (int) $hijack_abort['code'], 'Different source host must not abort another transfer' );
+
+		SM_Backup_Transfer::handle_incoming_action( array( 'action' => 'abort', 'transfer_id' => $tid ), 'https://owner.example.com' );
+		SM_Security::cleanup_directory( $src_zip['dir'] );
+	}
+
+	public function test_xfer_04_integrity_and_malicious_zip_rejection() {
+		SM_Mock_State::reset( 'https://dest.example.com' );
+
+		// 1. ZIP missing manifest.json must be rejected by validate_backup_zip.
+		$no_manifest = SM_Mock_State::$upload_basedir . '/no-manifest.zip';
+		$z1 = new ZipArchive();
+		$z1->open( $no_manifest, ZipArchive::CREATE | ZipArchive::OVERWRITE );
+		$z1->addFromString( 'random.txt', 'hello' );
+		$z1->close();
+		$check1 = SM_Backup_Transfer::validate_backup_zip( $no_manifest );
+		$this->assertFalse( $check1['valid'], 'ZIP missing manifest.json must be rejected' );
+
+		// 2. ZIP with Zip Slip entry must be rejected.
+		$slip = SM_Mock_State::$upload_basedir . '/slip.zip';
+		$z2 = new ZipArchive();
+		$z2->open( $slip, ZipArchive::CREATE | ZipArchive::OVERWRITE );
+		$z2->addFromString( 'manifest.json', '{"checksums":{"a":"b"}}' );
+		$z2->addFromString( '../evil.php', '<?php echo 1;' );
+		$z2->close();
+		$check2 = SM_Backup_Transfer::validate_backup_zip( $slip );
+		$this->assertFalse( $check2['valid'], 'ZIP with traversal/PHP entry must be rejected' );
+
+		// 3. Corrupted chunk SHA-256 must fail with 422, and corrupted final SHA-256 must fail & clean workspace.
+		$src_zip = $this->make_temp_backup_zip( 'bad-sha.zip', 50 );
+		$raw     = file_get_contents( $src_zip['path'] );
+		$init    = SM_Backup_Transfer::handle_incoming_action( array(
+			'action'       => 'init',
+			'source_site'  => 'https://source.example.com',
+			'filename'     => 'bad-sha.zip',
+			'file_size'    => strlen( $raw ),
+			'chunk_size'   => SM_Backup_Transfer::MIN_CHUNK_BYTES,
+			'total_chunks' => 1,
+			'file_sha256'  => str_repeat( 'a', 64 ),
+		), 'https://source.example.com' );
+		$tid = $init['transfer_id'];
+
+		$bad_chunk = SM_Backup_Transfer::handle_incoming_action( array(
+			'action'       => 'chunk',
+			'transfer_id'  => $tid,
+			'chunk_index'  => 0,
+			'chunk_sha256' => str_repeat( 'b', 64 ),
+			'chunk_data'   => base64_encode( $raw ),
+		), 'https://source.example.com' );
+		$this->assertEquals( 422, (int) $bad_chunk['code'], 'Chunk with mismatched SHA-256 must return 422' );
+
+		$ok_chunk = SM_Backup_Transfer::handle_incoming_action( array(
+			'action'       => 'chunk',
+			'transfer_id'  => $tid,
+			'chunk_index'  => 0,
+			'chunk_sha256' => hash( 'sha256', $raw ),
+			'chunk_data'   => base64_encode( $raw ),
+		), 'https://source.example.com' );
+		$this->assertTrue( ! empty( $ok_chunk['success'] ), 'Valid chunk must succeed' );
+
+		$bad_fin = SM_Backup_Transfer::handle_incoming_action( array(
+			'action'      => 'finalize',
+			'transfer_id' => $tid,
+		), 'https://source.example.com' );
+		$this->assertEquals( 422, (int) $bad_fin['code'], 'Finalize with mismatched full-file SHA-256 must return 422' );
+		$this->assertFalse( is_dir( SM_Mock_State::$upload_basedir . '/site-mover-tmp/' . $tid ), 'Failed finalize must clean up temp transfer directory' );
+		$this->assertFalse( is_file( SM_Mock_State::$upload_basedir . '/site-mover-inbox/bad-sha.zip' ), 'Failed finalize must never write file into inbox' );
+
+		@unlink( $no_manifest );
+		@unlink( $slip );
+		SM_Security::cleanup_directory( $src_zip['dir'] );
+	}
+
+	public function test_xfer_05_resolve_destination_settings_and_source_path_safety() {
+		SM_Mock_State::reset( 'https://source.example.com' );
+		$secret1 = SM_Sync_Engine::generate_shared_secret();
+		$secret2 = SM_Sync_Engine::generate_shared_secret();
+		SM_Sync_Engine::save_settings( array(
+			'mode'          => 'disabled',
+			'remote_url'    => 'https://active-dest.example.com',
+			'shared_secret' => $secret1,
+		) );
+		$saved_t = SM_Profiles::save_sync_target( 'Staging', array(
+			'remote_url'    => 'https://staging.example.com',
+			'shared_secret' => $secret2,
+		) );
+		$tid = $saved_t['target']['id'];
+
+		// UI options must NEVER expose raw shared_secret.
+		$ui_opts = SM_Backup_Transfer::get_ui_target_options();
+		$this->assertEquals( 2, count( $ui_opts ), 'UI target options must include active and saved sync target' );
+		$ui_json = SM_Security::safe_json_encode( $ui_opts );
+		$this->assertFalse( strpos( $ui_json, $secret1 ) !== false || strpos( $ui_json, $secret2 ) !== false, 'UI target options must never leak shared secrets' );
+
+		$r_active = SM_Backup_Transfer::resolve_destination_settings( 'active' );
+		$this->assertTrue( ! empty( $r_active['success'] ) && $r_active['settings']['shared_secret'] === $secret1, 'active ref must resolve active secret server-side' );
+
+		$r_target = SM_Backup_Transfer::resolve_destination_settings( 'target:' . $tid );
+		$this->assertTrue( ! empty( $r_target['success'] ) && $r_target['settings']['remote_url'] === 'https://staging.example.com', 'target:<id> ref must resolve saved target' );
+
+		$r_custom = SM_Backup_Transfer::resolve_destination_settings( 'custom', array(
+			'remote_url'    => 'custom-dest.example.com/',
+			'shared_secret' => $secret1,
+		) );
+		$this->assertTrue( ! empty( $r_custom['success'] ) && $r_custom['settings']['remote_url'] === 'https://custom-dest.example.com', 'custom ref must normalize scheme and trailing slash' );
+
+		// Source path traversal must be strictly blocked.
+		$bad_src = SM_Backup_Transfer::resolve_source_archive_path( 'inbox', '', '../wp-config.zip' );
+		$this->assertFalse( $bad_src['success'], 'Traversal filename must be rejected' );
+		$bad_scope = SM_Backup_Transfer::resolve_source_archive_path( 'export', 'import_123', 'test.zip' );
+		$this->assertFalse( $bad_scope['success'], 'Non-export job prefix must be rejected for export scope' );
+	}
+
+	public function test_xfer_06_admin_modal_cli_and_js_contracts() {
+		$root      = dirname( __DIR__ );
+		$admin_php = file_get_contents( $root . '/includes/class-sm-admin.php' );
+		$admin_js  = file_get_contents( $root . '/assets/js/admin.js' );
+		$sync_php  = file_get_contents( $root . '/includes/class-sm-sync-engine.php' );
+		$cli_php   = file_get_contents( $root . '/includes/class-sm-cli.php' );
+		$uninstall = file_get_contents( $root . '/uninstall.php' );
+
+		$this->assertTrue( strpos( $sync_php, "'/upload-backup'" ) !== false && strpos( $sync_php, 'rest_handle_upload_backup' ) !== false, 'Sync engine must register /upload-backup REST route' );
+		$this->assertTrue( strpos( $admin_php, 'id="sm-send-backup-modal"' ) !== false, 'Admin UI must render #sm-send-backup-modal' );
+		$this->assertTrue( strpos( $admin_php, 'type="password" id="sm-send-secret"' ) !== false, 'Send modal secret input must be masked as password' );
+		$this->assertTrue( strpos( $admin_php, 'wp_ajax_sm_send_backup_step' ) !== false && strpos( $admin_php, 'wp_ajax_sm_ping_send_target' ) !== false, 'Admin must register send backup AJAX actions' );
+		$this->assertTrue( strpos( $admin_js, 'openSendBackupModal' ) !== false && strpos( $admin_js, 'sm_send_backup_step' ) !== false, 'admin.js must implement openSendBackupModal and chunked transfer' );
+		$this->assertFalse( strpos( $admin_js, '+ err.message +' ) !== false, 'admin.js must never contain literal + err.message +' );
+		$this->assertTrue( strpos( $cli_php, 'function send_backup(' ) !== false, 'SM_CLI must expose send_backup command' );
+		$this->assertTrue( strpos( $uninstall, 'sm_xfer_session_' ) !== false, 'uninstall.php must clean up sm_xfer_session_ transients' );
 	}
 }
 

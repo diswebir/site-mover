@@ -86,7 +86,7 @@ class SM_Redirects {
 	 */
 	public function export_redirection_json() {
 		$out = array(
-			'plugin'    => array( 'version' => defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1', 'generator' => 'Site Mover' ),
+			'plugin'    => array( 'version' => defined( 'SM_VERSION' ) ? SM_VERSION : '7.1.0', 'generator' => 'Site Mover' ),
 			'redirects' => array(),
 		);
 		foreach ( $this->get_rules() as $r ) {

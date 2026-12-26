@@ -14,6 +14,7 @@
  *   wp site-mover sync_diff [--allow-local=1] [--format=json]
  *   wp site-mover sync_push --entity=product --id=123 [--taxonomy=product_cat] [--allow-local=1]
  *   wp site-mover sync_retry [--allow-local=1] [--respect-backoff=1]
+ *   wp site-mover send_backup --file=/path/to/export.zip [--target=<id>] [--remote-url=<url> --secret=<secret>] [--chunk-kb=512] [--allow-local=1] [--ssl-verify=1] [--format=json]
  *
  * @package SiteMover
  */
@@ -99,7 +100,7 @@ class SM_CLI {
 
 		$is_json = isset( $assoc_args['format'] ) && 'json' === $assoc_args['format'];
 		if ( ! $is_json ) {
-			WP_CLI::line( 'Starting Site Mover v' . ( defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1' ) . ' export...' );
+			WP_CLI::line( 'Starting Site Mover v' . ( defined( 'SM_VERSION' ) ? SM_VERSION : '7.1.0' ) . ' export...' );
 		}
 		$exporter = new SM_Exporter();
 		$result   = $exporter->build_export_zip( $options );
@@ -419,5 +420,74 @@ class SM_CLI {
 			}
 		}
 		WP_CLI::success( isset( $res['message'] ) ? $res['message'] : 'Retry complete.' );
+	}
+
+	/**
+	 * Send a local Site Mover backup ZIP directly to a destination site's protected Inbox.
+	 */
+	public function send_backup( $args = array(), $assoc_args = array() ) {
+		$file = isset( $assoc_args['file'] ) ? (string) $assoc_args['file'] : '';
+		if ( '' === $file || ! is_file( $file ) || ! is_readable( $file ) ) {
+			WP_CLI::error( 'Please provide a valid --file=/path/to/export.zip' );
+		}
+
+		$target_ref = 'active';
+		$override   = array();
+		if ( ! empty( $assoc_args['target'] ) ) {
+			$target_ref = 'target:' . sanitize_key( (string) $assoc_args['target'] );
+		} elseif ( ! empty( $assoc_args['remote-url'] ) || ! empty( $assoc_args['secret'] ) ) {
+			$target_ref = 'custom';
+			$override   = array(
+				'remote_url'       => isset( $assoc_args['remote-url'] ) ? (string) $assoc_args['remote-url'] : '',
+				'shared_secret'    => isset( $assoc_args['secret'] ) ? (string) $assoc_args['secret'] : '',
+				'allow_local_sync' => self::parse_bool_flag( $assoc_args, 'allow-local', false ),
+				'ssl_verify'       => self::parse_bool_flag( $assoc_args, 'ssl-verify', true ),
+			);
+		}
+
+		$resolved = SM_Backup_Transfer::resolve_destination_settings( $target_ref, $override );
+		if ( empty( $resolved['success'] ) ) {
+			WP_CLI::error( isset( $resolved['message'] ) ? $resolved['message'] : 'Invalid destination settings.' );
+		}
+		$dest_settings = $resolved['settings'];
+		if ( isset( $assoc_args['allow-local'] ) ) {
+			$dest_settings['allow_local_sync'] = self::parse_bool_flag( $assoc_args, 'allow-local', false );
+		}
+		if ( isset( $assoc_args['ssl-verify'] ) ) {
+			$dest_settings['ssl_verify'] = self::parse_bool_flag( $assoc_args, 'ssl-verify', true );
+		}
+
+		$chunk_kb    = isset( $assoc_args['chunk-kb'] ) ? max( 64, min( 2048, (int) $assoc_args['chunk-kb'] ) ) : 512;
+		$chunk_bytes = $chunk_kb * 1024;
+		$is_json     = isset( $assoc_args['format'] ) && 'json' === $assoc_args['format'];
+
+		$on_progress = null;
+		if ( ! $is_json ) {
+			WP_CLI::line( sprintf( 'Sending %s to %s (%d KB chunks)...', basename( $file ), $dest_settings['remote_url'], $chunk_kb ) );
+			$on_progress = function ( $sent_chunks, $total_chunks, $bytes_sent, $total_bytes ) {
+				WP_CLI::line( sprintf(
+					'  Chunk %d/%d (%.2f / %.2f MB)',
+					(int) $sent_chunks,
+					(int) $total_chunks,
+					$bytes_sent / 1048576,
+					$total_bytes / 1048576
+				) );
+			};
+		}
+
+		$res = SM_Backup_Transfer::push_backup_file( $file, $dest_settings, $chunk_bytes, $on_progress );
+		if ( empty( $res['success'] ) ) {
+			WP_CLI::error( isset( $res['message'] ) ? $res['message'] : 'Backup transfer failed.' );
+		}
+		if ( $is_json ) {
+			WP_CLI::line( SM_Security::safe_json_encode( $res, JSON_PRETTY_PRINT ) );
+			return;
+		}
+		WP_CLI::success( sprintf(
+			'Backup delivered to destination Inbox: %s (%.2f MB in %ss)',
+			isset( $res['saved_filename'] ) ? $res['saved_filename'] : basename( $file ),
+			isset( $res['size_mb'] ) ? (float) $res['size_mb'] : 0,
+			isset( $res['duration_sec'] ) ? $res['duration_sec'] : 0
+		) );
 	}
 }

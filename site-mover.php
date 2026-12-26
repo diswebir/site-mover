@@ -3,7 +3,7 @@
  * Plugin Name:       Site Mover
  * Plugin URI:        https://github.com/diswebir/site-mover
  * Description:       Enterprise-grade clean migration, rebuild, and real-time HMAC sync toolkit for WordPress & WooCommerce with AES-256-GCM encryption, PII anonymizer, conflict resolution, nav menus, site settings, 301 redirect exporter, 1-click safe rollback, scheduled backups, multi-target sync, orphan detection, and WP-CLI.
- * Version:           7.0.1
+ * Version:           7.1.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Disweb
@@ -21,7 +21,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'SM_VERSION', '7.0.1' );
+define( 'SM_VERSION', '7.1.0' );
 define( 'SM_PLUGIN_FILE', __FILE__ );
 define( 'SM_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SM_PLUGIN_URL', plugin_dir_url( __FILE__ ) );

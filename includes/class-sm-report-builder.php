@@ -17,7 +17,7 @@ class SM_Report_Builder {
 	public static function build_printable_html( $report_data ) {
 		$d       = is_array( $report_data ) ? $report_data : array();
 		$site    = function_exists( 'site_url' ) ? (string) site_url() : '';
-		$ver     = defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1';
+		$ver     = defined( 'SM_VERSION' ) ? SM_VERSION : '7.1.0';
 		$date    = gmdate( 'Y-m-d H:i:s' ) . ' UTC';
 		$is_dry  = ! empty( $d['dry_run'] );
 		$is_exp  = isset( $d['manifest'] ) && is_array( $d['manifest'] );
@@ -140,7 +140,7 @@ class SM_Report_Builder {
 	public static function build_diagnostics_text( $health_checks ) {
 		$lines = array(
 			'=== Site Mover System Diagnostics ===',
-			'Plugin Version: ' . ( defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1' ),
+			'Plugin Version: ' . ( defined( 'SM_VERSION' ) ? SM_VERSION : '7.1.0' ),
 			'Site URL: ' . ( function_exists( 'site_url' ) ? site_url() : 'N/A' ),
 			'Generated At: ' . gmdate( 'Y-m-d H:i:s' ) . ' UTC',
 			'------------------------------------------------',

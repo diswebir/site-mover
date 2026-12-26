@@ -454,7 +454,7 @@ class SM_Scheduler {
 				if ( function_exists( $http_fn ) ) {
 					$payload = array(
 						'plugin'    => 'site-mover',
-						'version'   => defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1',
+						'version'   => defined( 'SM_VERSION' ) ? SM_VERSION : '7.1.0',
 						'event'     => (string) $event,
 						'site'      => function_exists( 'site_url' ) ? (string) site_url() : '',
 						'title'     => (string) $title,

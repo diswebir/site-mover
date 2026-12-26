@@ -652,6 +652,11 @@ class SM_Sync_Engine {
 			'callback'            => array( $this, 'rest_handle_inventory' ),
 			'permission_callback' => '__return_true', // Authenticated cryptographically via HMAC-SHA256 in handler
 		) );
+		register_rest_route( self::REST_NAMESPACE, '/upload-backup', array(
+			'methods'             => 'POST',
+			'callback'            => array( $this, 'rest_handle_upload_backup' ),
+			'permission_callback' => '__return_true', // Authenticated cryptographically via HMAC-SHA256 in handler
+		) );
 	}
 
 	/**
@@ -1013,7 +1018,7 @@ class SM_Sync_Engine {
 		$signature_v2 = self::compute_signature_v2( $timestamp, $nonce, $endpoint, $local_host, $raw_body, $secret );
 		$start_ms     = microtime( true );
 		$timeout      = max( 3, min( 60, isset( $settings['timeout'] ) ? (int) $settings['timeout'] : 15 ) );
-		if ( '/inventory' === $endpoint ) {
+		if ( '/inventory' === $endpoint || '/upload-backup' === $endpoint ) {
 			$timeout = max( 30, $timeout );
 		}
 
@@ -1037,7 +1042,9 @@ class SM_Sync_Engine {
 
 		if ( is_wp_error( $response ) ) {
 			$err = $response->get_error_message();
-			self::record_log( 'push', $log_entity, $log_label, 'error', $err, $latency );
+			if ( '' !== (string) $log_entity ) {
+				self::record_log( 'push', $log_entity, $log_label, 'error', $err, $latency );
+			}
 			return array( 'success' => false, 'http_code' => 0, 'message' => $err, 'latency_ms' => $latency );
 		}
 
@@ -1061,6 +1068,8 @@ class SM_Sync_Engine {
 		if ( ! $ok && ! is_array( $body ) ) {
 			if ( 404 === $code && '/inventory' === $endpoint ) {
 				$msg = 'اندپوینت مقایسه زنده (/inventory) در سایت مقصد یافت نشد (HTTP 404). لطفاً مطمئن شوید آخرین نسخه افزونه روی سایت مقصد نیز نصب است و پیوندهای یکتا ذخیره شده‌اند.';
+			} elseif ( 404 === $code && '/upload-backup' === $endpoint ) {
+				$msg = 'اندپوینت دریافت بکاپ (/upload-backup) در سایت مقصد یافت نشد (HTTP 404). لطفاً مطمئن شوید آخرین نسخه افزونه روی سایت مقصد نصب است و پیوندهای یکتا ذخیره شده‌اند.';
 			} else {
 				$stripped  = function_exists( 'wp_strip_all_tags' ) ? wp_strip_all_tags( $raw_resp ) : strip_tags( $raw_resp );
 				$plain_err = trim( (string) preg_replace( '/\s+/', ' ', $stripped ) );
@@ -1071,7 +1080,9 @@ class SM_Sync_Engine {
 			}
 		}
 
-		self::record_log( '/ping' === $endpoint ? 'ping' : 'push', $log_entity, $log_label, $ok ? 'ok' : 'error', $msg, $latency );
+		if ( '' !== (string) $log_entity ) {
+			self::record_log( '/ping' === $endpoint ? 'ping' : 'push', $log_entity, $log_label, $ok ? 'ok' : 'error', $msg, $latency );
+		}
 
 		$clock_skew = ( is_array( $body ) && ! empty( $body['server_time'] ) ) ? abs( time() - (int) $body['server_time'] ) : 0;
 		return array(
@@ -1831,13 +1842,45 @@ class SM_Sync_Engine {
 			'success'      => true,
 			'message'      => 'اتصال ایمن HMAC-SHA256 با سایت مقصد برقرار و تأیید شد.',
 			'destination'  => site_url(),
-			'version'      => defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1',
+			'version'      => defined( 'SM_VERSION' ) ? SM_VERSION : '7.1.0',
 			'php_version'  => PHP_VERSION,
 			'wp_version'   => function_exists( 'get_bloginfo' ) ? (string) get_bloginfo( 'version' ) : '',
 			'wc_active'    => class_exists( 'WooCommerce' ),
 			'hpos_enabled' => $hpos_on,
 			'server_time'  => time(),
 		), 200 );
+	}
+
+	/**
+	 * REST Handler: POST /wp-json/site-mover/v1/upload-backup
+	 * Receives SHA-256-verified backup ZIP chunks straight into Destination's protected Inbox.
+	 */
+	public function rest_handle_upload_backup( $request ) {
+		$settings   = self::get_settings();
+		$raw_body   = $request->get_body();
+		$source_url = (string) $request->get_header( 'x-sm-source' );
+		$auth       = self::verify_incoming_signature(
+			$request->get_header( 'x-sm-timestamp' ),
+			$request->get_header( 'x-sm-nonce' ),
+			$request->get_header( 'x-sm-signature' ),
+			$source_url,
+			$raw_body,
+			$settings,
+			SM_Backup_Transfer::REST_ENDPOINT,
+			(string) $request->get_header( 'x-sm-signature-v2' )
+		);
+		if ( ! $auth['valid'] ) {
+			self::record_auth_error_log( 'receive', $source_url, $auth['error'], $settings );
+			return new WP_REST_Response( array( 'success' => false, 'message' => $auth['error'] ), $auth['code'] );
+		}
+		$payload = json_decode( $raw_body, true );
+		if ( json_last_error() !== JSON_ERROR_NONE || ! is_array( $payload ) ) {
+			return new WP_REST_Response( array( 'success' => false, 'message' => 'ساختار JSON ارسالی نامعتبر است.' ), 400 );
+		}
+		$res  = SM_Backup_Transfer::handle_incoming_action( $payload, $source_url );
+		$code = isset( $res['code'] ) ? (int) $res['code'] : ( ! empty( $res['success'] ) ? 200 : 400 );
+		unset( $res['code'] );
+		return new WP_REST_Response( $res, $code );
 	}
 
 	/**

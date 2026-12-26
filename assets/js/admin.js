@@ -736,13 +736,32 @@
 						const secFlags = (payload.encrypted ? ' [رمزنگاری AES-256]' : '') + (payload.anonymized ? ' [ناشناس‌سازی PII]' : '');
 						showBanner('success', 'استخراج با موفقیت انجام شد' + secFlags + ': ' + (c.users || 0) + ' کاربر، ' + (c.products || 0) + ' محصول، ' + (c.posts || 0) + ' نوشته، ' + (c.pages || 0) + ' برگه، ' + (c.custom_posts || 0) + ' پست‌تایپ سفارشی (' + (c.cpt_taxonomies || 0) + ' ترم)، ' + (c.orders || 0) + ' سفارش، ' + (c.nav_menus || 0) + ' فهرست و ' + (c.media || 0) + ' رسانه اصلی.');
 						if (payload.download_url && downloadSlot) {
+							const slotWrap = document.createElement('div');
+							slotWrap.className = 'sm-btn-group';
+							slotWrap.style.alignItems = 'center';
 							const a = document.createElement('a');
 							a.href = payload.download_url;
 							a.className = 'sm-btn sm-btn-success';
 							a.style.display = 'inline-block';
 							a.style.textDecoration = 'none';
 							a.textContent = 'دانلود فایل ZIP خروجی (' + (payload.zip_filename || 'export.zip') + ')';
-							downloadSlot.appendChild(a);
+							slotWrap.appendChild(a);
+							if (payload.job_id && payload.zip_filename) {
+								const btnSend = document.createElement('button');
+								btnSend.type = 'button';
+								btnSend.className = 'sm-btn sm-btn-secondary';
+								btnSend.textContent = 'ارسال به سایت مقصد';
+								btnSend.addEventListener('click', function () {
+									openSendBackupModal({
+										scope: 'export',
+										job: payload.job_id,
+										file: payload.zip_filename,
+										size_mb: ''
+									});
+								});
+								slotWrap.appendChild(btnSend);
+							}
+							downloadSlot.appendChild(slotWrap);
 						}
 						loadArchives();
 						loadHistory();
@@ -1193,6 +1212,22 @@
 					});
 				});
 				grp.appendChild(btnCopyInb);
+			}
+
+			if (it.scope === 'export' || it.scope === 'inbox') {
+				const btnSendArch = document.createElement('button');
+				btnSendArch.type = 'button';
+				btnSendArch.className = 'sm-btn sm-btn-primary sm-btn-sm';
+				btnSendArch.textContent = 'ارسال به مقصد';
+				btnSendArch.addEventListener('click', function () {
+					openSendBackupModal({
+						scope: it.scope,
+						job: it.scope === 'export' ? it.id : '',
+						file: it.filename,
+						size_mb: it.size_mb || 0
+					});
+				});
+				grp.appendChild(btnSendArch);
 			}
 
 			if (it.download_url) {
@@ -2788,7 +2823,9 @@
 			import: 'درون‌ریزی واقعی',
 			dry_run: 'شبیه‌سازی (Dry-Run)',
 			scheduled_export: 'بکاپ زمان‌بندی‌شده',
-			rollback: 'بازگردانی (Rollback)'
+			rollback: 'بازگردانی (Rollback)',
+			backup_sent: 'ارسال بکاپ به مقصد',
+			backup_received: 'دریافت بکاپ از مبدا'
 		};
 		const wrap = document.createElement('div');
 		wrap.className = 'sm-table-wrap';
@@ -3042,6 +3079,346 @@
 					showBanner('error', 'خطا در ارسال اعلان آزمایشی: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
+		});
+	}
+
+	// 8. Send Backup to Destination Modal Controller
+	const sendModal = document.getElementById('sm-send-backup-modal');
+	const sendFileScope = document.getElementById('sm-send-file-scope');
+	const sendFileName = document.getElementById('sm-send-file-name');
+	const sendFileSize = document.getElementById('sm-send-file-size');
+	const sendTargetSel = document.getElementById('sm-send-target-select');
+	const sendCustomFields = document.getElementById('sm-send-custom-fields');
+	const sendRemoteUrl = document.getElementById('sm-send-remote-url');
+	const sendSecretInput = document.getElementById('sm-send-secret');
+	const sendToggleSecretBtn = document.getElementById('sm-btn-toggle-send-secret');
+	const sendSslVerifyCb = document.getElementById('sm-send-ssl-verify');
+	const sendAllowLocalCb = document.getElementById('sm-send-allow-local');
+	const sendChunkSizeSel = document.getElementById('sm-send-chunk-size');
+	const sendPingBtn = document.getElementById('sm-btn-ping-send-target');
+	const sendStartBtn = document.getElementById('sm-btn-start-send-backup');
+	const sendCancelBtn = document.getElementById('sm-btn-cancel-send-backup');
+	const sendCloseBtn = document.getElementById('sm-btn-close-send-modal');
+	const sendXBtn = document.getElementById('sm-btn-x-send-modal');
+	const sendStatusWrap = document.getElementById('sm-send-status-wrap');
+	const sendStatusBanner = document.getElementById('sm-send-status-banner');
+	const sendProgressBar = document.getElementById('sm-send-progress-bar');
+	const sendStatusText = document.getElementById('sm-send-status-text');
+
+	let sendContext = null;
+	let sendInFlight = false;
+	let sendCancelFlag = false;
+	let activeSendSessionId = '';
+
+	function formatMb(bytes) {
+		return (Math.max(0, Number(bytes) || 0) / 1048576).toFixed(2) + ' MB';
+	}
+
+	function setSendStatus(type, msg, pct, detail) {
+		if (sendStatusWrap) sendStatusWrap.style.display = 'block';
+		if (sendStatusBanner) {
+			sendStatusBanner.className = 'sm-banner is-' + (type || 'success');
+			sendStatusBanner.textContent = msg || '';
+			sendStatusBanner.style.display = msg ? 'flex' : 'none';
+		}
+		if (sendProgressBar && typeof pct === 'number') {
+			sendProgressBar.style.width = Math.max(0, Math.min(100, pct)) + '%';
+		}
+		if (sendStatusText && typeof detail === 'string') {
+			sendStatusText.textContent = detail;
+		}
+	}
+
+	function syncSendCustomVisibility() {
+		if (!sendTargetSel || !sendCustomFields) return;
+		sendCustomFields.style.display = (sendTargetSel.value === 'custom') ? 'flex' : 'none';
+	}
+
+	function populateSendTargets(list) {
+		if (!sendTargetSel) return;
+		const prevVal = sendTargetSel.value;
+		sendTargetSel.innerHTML = '';
+		const items = Array.isArray(list) ? list : [];
+		items.forEach(function (t) {
+			if (!t || !t.ref) return;
+			const opt = document.createElement('option');
+			opt.value = t.ref;
+			opt.textContent = (t.label || t.ref) + (t.host ? (' (' + t.host + ')') : '');
+			sendTargetSel.appendChild(opt);
+		});
+		const customOpt = document.createElement('option');
+		customOpt.value = 'custom';
+		customOpt.textContent = '— وارد کردن دستی آدرس و کلید مشترک —';
+		sendTargetSel.appendChild(customOpt);
+
+		if (prevVal && sendTargetSel.querySelector('option[value="' + prevVal.replace(/["\\]/g, '') + '"]')) {
+			sendTargetSel.value = prevVal;
+		} else if (items.length > 0 && items[0].ref) {
+			sendTargetSel.value = items[0].ref;
+		} else {
+			sendTargetSel.value = 'custom';
+		}
+		syncSendCustomVisibility();
+	}
+
+	async function refreshSendTargetsFromServer() {
+		try {
+			const fd = new FormData();
+			fd.append('action', 'sm_get_send_targets');
+			fd.append('nonce', SM_Ajax.nonce);
+			const res = await postAjax(fd, 0);
+			if (res && res.success && res.data && Array.isArray(res.data.targets)) {
+				SM_Ajax.send_targets = res.data.targets;
+				populateSendTargets(res.data.targets);
+			}
+		} catch (e) {
+			// Keep currently rendered list on transient failure
+		}
+	}
+
+	function setSendBusy(busy) {
+		sendInFlight = !!busy;
+		isRunningJob = !!busy;
+		if (sendStartBtn) sendStartBtn.disabled = !!busy;
+		if (sendPingBtn) sendPingBtn.disabled = !!busy;
+		if (sendTargetSel) sendTargetSel.disabled = !!busy;
+		if (sendChunkSizeSel) sendChunkSizeSel.disabled = !!busy;
+		if (sendCancelBtn) sendCancelBtn.style.display = busy ? 'inline-flex' : 'none';
+		if (sendCloseBtn) sendCloseBtn.disabled = !!busy;
+		if (sendXBtn) sendXBtn.disabled = !!busy;
+	}
+
+	function appendSendDestinationFields(fd) {
+		const ref = sendTargetSel ? sendTargetSel.value : 'custom';
+		fd.append('target_ref', ref);
+		if (ref === 'custom') {
+			fd.append('remote_url', sendRemoteUrl ? sendRemoteUrl.value.trim() : '');
+			fd.append('shared_secret', sendSecretInput ? sendSecretInput.value.trim() : '');
+			if (sendSslVerifyCb && sendSslVerifyCb.checked) fd.append('ssl_verify', '1');
+			if (sendAllowLocalCb && sendAllowLocalCb.checked) fd.append('allow_local_sync', '1');
+		}
+	}
+
+	function openSendBackupModal(ctx) {
+		if (!sendModal || !ctx || !ctx.file) return;
+		sendContext = ctx;
+		sendCancelFlag = false;
+		activeSendSessionId = '';
+		if (sendFileScope) sendFileScope.textContent = (ctx.scope === 'inbox') ? 'Inbox' : 'Export';
+		if (sendFileName) sendFileName.textContent = String(ctx.file);
+		if (sendFileSize) {
+			sendFileSize.textContent = (ctx.size_mb !== '' && ctx.size_mb !== null && typeof ctx.size_mb !== 'undefined')
+				? (String(ctx.size_mb) + ' MB')
+				: '';
+			sendFileSize.style.display = sendFileSize.textContent ? 'inline-block' : 'none';
+		}
+		if (sendStatusWrap) sendStatusWrap.style.display = 'none';
+		if (sendProgressBar) sendProgressBar.style.width = '0%';
+		if (sendStatusText) sendStatusText.textContent = '';
+		populateSendTargets(SM_Ajax.send_targets || []);
+		sendModal.style.display = 'flex';
+		refreshSendTargetsFromServer();
+		if (sendTargetSel) sendTargetSel.focus();
+	}
+
+	function closeSendBackupModal() {
+		if (!sendModal) return;
+		if (sendInFlight) {
+			if (!window.confirm('ارسال بکاپ هنوز در حال انجام است. آیا می‌خواهید ارسال متوقف و پنجره بسته شود؟')) {
+				return;
+			}
+			sendCancelFlag = true;
+			return;
+		}
+		sendModal.style.display = 'none';
+		sendContext = null;
+	}
+
+	if (sendTargetSel) {
+		sendTargetSel.addEventListener('change', syncSendCustomVisibility);
+	}
+	if (sendToggleSecretBtn && sendSecretInput) {
+		sendToggleSecretBtn.addEventListener('click', function () {
+			const show = sendSecretInput.type === 'password';
+			sendSecretInput.type = show ? 'text' : 'password';
+			sendToggleSecretBtn.textContent = show ? 'مخفی' : 'نمایش';
+		});
+	}
+	if (sendCloseBtn) sendCloseBtn.addEventListener('click', closeSendBackupModal);
+	if (sendXBtn) sendXBtn.addEventListener('click', closeSendBackupModal);
+	if (sendModal) {
+		sendModal.addEventListener('click', function (e) {
+			if (e.target === sendModal) closeSendBackupModal();
+		});
+	}
+	document.addEventListener('keydown', function (e) {
+		if (e.key === 'Escape' && sendModal && sendModal.style.display === 'flex') {
+			closeSendBackupModal();
+		}
+	});
+
+	if (sendPingBtn) {
+		sendPingBtn.addEventListener('click', function () {
+			if (sendTargetSel && sendTargetSel.value === 'custom') {
+				const rUrl = sendRemoteUrl ? sendRemoteUrl.value.trim() : '';
+				const sec = sendSecretInput ? sendSecretInput.value.trim() : '';
+				if (!rUrl || sec.length < 24) {
+					setSendStatus('error', 'آدرس سایت مقصد و کلید مشترک حداقل ۲۴ کاراکتری را وارد کنید.', 0, '');
+					return;
+				}
+			}
+			withButtonBusy(sendPingBtn, 'در حال تست...', async function () {
+				try {
+					const fd = new FormData();
+					fd.append('action', 'sm_ping_send_target');
+					fd.append('nonce', SM_Ajax.nonce);
+					appendSendDestinationFields(fd);
+					const res = await postAjax(fd, 0);
+					if (res && res.success) {
+						const msg = (res.data && res.data.message ? res.data.message : 'اتصال برقرار شد.')
+							+ (res.data && res.data.latency_ms ? (' (' + res.data.latency_ms + ' ms)') : '');
+						setSendStatus('success', msg, 0, '');
+					} else {
+						setSendStatus('error', extractErrorMessage(res, 'تست اتصال با سایت مقصد ناموفق بود.'), 0, '');
+					}
+				} catch (err) {
+					setSendStatus('error', 'خطا در تست اتصال: ' + (err && err.message ? err.message : 'خطای نامشخص'), 0, '');
+				}
+			});
+		});
+	}
+
+	if (sendCancelBtn) {
+		sendCancelBtn.addEventListener('click', function () {
+			sendCancelFlag = true;
+			sendCancelBtn.disabled = true;
+			setSendStatus('warn', 'در حال لغو ارسال و پاک‌سازی فایل موقت در سایت مقصد...', undefined, 'لطفاً چند لحظه صبر کنید...');
+		});
+	}
+
+	async function abortSendSession(sessionId) {
+		if (!sessionId) return;
+		try {
+			const fd = new FormData();
+			fd.append('action', 'sm_send_backup_step');
+			fd.append('nonce', SM_Ajax.nonce);
+			fd.append('phase', 'abort');
+			fd.append('session_id', sessionId);
+			await postAjax(fd, 0);
+		} catch (e) {}
+	}
+
+	if (sendStartBtn) {
+		sendStartBtn.addEventListener('click', async function () {
+			if (!sendContext || sendInFlight) return;
+			if (sendTargetSel && sendTargetSel.value === 'custom') {
+				const rUrl = sendRemoteUrl ? sendRemoteUrl.value.trim() : '';
+				const sec = sendSecretInput ? sendSecretInput.value.trim() : '';
+				if (!rUrl || sec.length < 24) {
+					setSendStatus('error', 'آدرس سایت مقصد و کلید مشترک حداقل ۲۴ کاراکتری الزامی است.', 0, '');
+					return;
+				}
+			}
+
+			sendCancelFlag = false;
+			activeSendSessionId = '';
+			if (sendCancelBtn) sendCancelBtn.disabled = false;
+			setSendBusy(true);
+			setSendStatus('warn', 'در حال آماده‌سازی نشست ارسال و محاسبه امضای SHA-256...', 2, '');
+
+			try {
+				const initFd = new FormData();
+				initFd.append('action', 'sm_send_backup_step');
+				initFd.append('nonce', SM_Ajax.nonce);
+				initFd.append('phase', 'init');
+				initFd.append('scope', sendContext.scope || 'export');
+				initFd.append('job', sendContext.job || '');
+				initFd.append('file', sendContext.file || '');
+				initFd.append('chunk_size', sendChunkSizeSel ? sendChunkSizeSel.value : '524288');
+				appendSendDestinationFields(initFd);
+
+				const initRes = await postAjax(initFd, 1);
+				if (!initRes || !initRes.success || !initRes.data || !initRes.data.session_id) {
+					setSendStatus('error', extractErrorMessage(initRes, 'شروع نشست ارسال در سایت مقصد ناموفق بود.'), 0, '');
+					return;
+				}
+
+				const initData = initRes.data;
+				activeSendSessionId = initData.session_id;
+				const totalChunks = Number(initData.total_chunks) || 1;
+				const totalBytes = Number(initData.file_size) || 0;
+				setSendStatus('warn', 'در حال ارسال قطعات بکاپ به ' + (initData.destination || 'سایت مقصد') + '...', 4, 'قطعه ۰ از ' + totalChunks + ' — ' + formatMb(0) + ' از ' + formatMb(totalBytes));
+
+				for (let idx = 0; idx < totalChunks; idx++) {
+					if (sendCancelFlag) {
+						await abortSendSession(activeSendSessionId);
+						activeSendSessionId = '';
+						setSendStatus('warn', 'ارسال بکاپ لغو شد و فایل موقت در سایت مقصد پاک‌سازی گردید.', 0, '');
+						return;
+					}
+					const cFd = new FormData();
+					cFd.append('action', 'sm_send_backup_step');
+					cFd.append('nonce', SM_Ajax.nonce);
+					cFd.append('phase', 'chunk');
+					cFd.append('session_id', activeSendSessionId);
+					cFd.append('chunk_index', String(idx));
+
+					const cRes = await postAjax(cFd, 2);
+					if (!cRes || !cRes.success || !cRes.data) {
+						await abortSendSession(activeSendSessionId);
+						activeSendSessionId = '';
+						setSendStatus('error', extractErrorMessage(cRes, 'خطا در ارسال قطعه ' + (idx + 1) + ' از ' + totalChunks + '.'), 0, '');
+						return;
+					}
+					const pct = Number(cRes.data.progress) || Math.round(((idx + 1) / totalChunks) * 95);
+					const sent = Number(cRes.data.bytes_sent) || 0;
+					setSendStatus(
+						'warn',
+						'در حال ارسال قطعات بکاپ به ' + (initData.destination || 'سایت مقصد') + '...',
+						pct,
+						'قطعه ' + (idx + 1) + ' از ' + totalChunks + ' — ' + formatMb(sent) + ' از ' + formatMb(totalBytes) + ' (' + pct + '%)'
+					);
+				}
+
+				if (sendCancelFlag) {
+					await abortSendSession(activeSendSessionId);
+					activeSendSessionId = '';
+					setSendStatus('warn', 'ارسال بکاپ لغو شد و فایل موقت در سایت مقصد پاک‌سازی گردید.', 0, '');
+					return;
+				}
+
+				setSendStatus('warn', 'در حال تأیید نهایی امضای SHA-256 و انتقال به پوشه Inbox سایت مقصد...', 97, 'لطفاً صبر کنید...');
+				const finFd = new FormData();
+				finFd.append('action', 'sm_send_backup_step');
+				finFd.append('nonce', SM_Ajax.nonce);
+				finFd.append('phase', 'finalize');
+				finFd.append('session_id', activeSendSessionId);
+
+				const finRes = await postAjax(finFd, 1);
+				activeSendSessionId = '';
+				if (!finRes || !finRes.success || !finRes.data) {
+					setSendStatus('error', extractErrorMessage(finRes, 'تأیید نهایی بکاپ در سایت مقصد ناموفق بود.'), 0, '');
+					return;
+				}
+
+				const finData = finRes.data;
+				const doneMsg = finData.message || ('بکاپ «' + (finData.saved_filename || initData.filename) + '» با موفقیت به Inbox سایت مقصد ارسال شد.');
+				const detailTxt = 'فایل ذخیره‌شده در مقصد: ' + (finData.saved_filename || initData.filename)
+					+ ' | حجم: ' + formatMb(finData.size_bytes || totalBytes)
+					+ (typeof finData.duration_sec === 'number' ? (' | مدت: ' + finData.duration_sec + ' ثانیه') : '');
+				setSendStatus('success', doneMsg, 100, detailTxt);
+				showToast('success', doneMsg);
+				if (typeof loadHistory === 'function') loadHistory();
+				if (typeof loadSyncLogs === 'function') loadSyncLogs();
+			} catch (err) {
+				if (activeSendSessionId) {
+					await abortSendSession(activeSendSessionId);
+					activeSendSessionId = '';
+				}
+				setSendStatus('error', 'خطا در ارسال بکاپ: ' + (err && err.message ? err.message : 'خطای نامشخص'), 0, '');
+			} finally {
+				setSendBusy(false);
+			}
 		});
 	}
 })();

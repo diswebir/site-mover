@@ -39,6 +39,7 @@ class SM_Mock_State {
 	public static $emails           = array();
 	public static $cache_deletes    = array();
 	public static $http_force_fail  = false;
+	public static $http_handler     = null;
 	public static $current_user_cap = true;
 	public static $nonce_valid      = true;
 	public static $next_id          = 1000;
@@ -68,6 +69,7 @@ class SM_Mock_State {
 		self::$emails           = array();
 		self::$cache_deletes    = array();
 		self::$http_force_fail  = false;
+		self::$http_handler     = null;
 		self::$current_user_cap = true;
 		self::$nonce_valid      = true;
 		self::$next_id          = 1000;
@@ -511,6 +513,9 @@ if ( ! function_exists( 'wp_safe_remote_post' ) ) {
 		if ( SM_Mock_State::$http_force_fail ) {
 			return new WP_Error( 'http_failed', 'Simulated network failure' );
 		}
+		if ( is_callable( SM_Mock_State::$http_handler ) ) {
+			return call_user_func( SM_Mock_State::$http_handler, $url, $args );
+		}
 		return array( 'response' => array( 'code' => 200 ), 'body' => '{"success":true,"message":"pong"}' );
 	}
 }
@@ -519,6 +524,9 @@ if ( ! function_exists( 'wp_remote_post' ) ) {
 		SM_Mock_State::$http_calls[] = array( 'fn' => 'wp_remote_post', 'url' => $url, 'args' => $args );
 		if ( SM_Mock_State::$http_force_fail ) {
 			return new WP_Error( 'http_failed', 'Simulated network failure' );
+		}
+		if ( is_callable( SM_Mock_State::$http_handler ) ) {
+			return call_user_func( SM_Mock_State::$http_handler, $url, $args );
 		}
 		return array( 'response' => array( 'code' => 200 ), 'body' => '{"success":true,"message":"pong"}' );
 	}

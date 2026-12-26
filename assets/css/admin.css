@@ -1230,3 +1230,104 @@ body.toplevel_page_site-mover .notice,
 	background: #fee2e2;
 	color: #991b1b;
 }
+
+/* --- Send Backup to Destination Modal --- */
+.sm-modal-backdrop {
+	position: fixed;
+	inset: 0;
+	background: rgba(15, 23, 42, 0.55);
+	backdrop-filter: blur(2px);
+	z-index: 100100;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: var(--sp-4);
+}
+.sm-modal {
+	width: 100%;
+	max-width: 620px;
+	max-height: 92vh;
+	overflow-y: auto;
+	background: var(--bg-surface);
+	border: 1px solid var(--border-color);
+	border-radius: var(--radius-card);
+	box-shadow: 0 20px 50px rgba(15, 23, 42, 0.22);
+	direction: rtl;
+	color: var(--text-primary);
+}
+.sm-modal-head {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: var(--sp-3);
+	padding: var(--sp-4) var(--sp-5);
+	border-bottom: 1px solid var(--border-color);
+}
+.sm-modal-head h3 {
+	margin: 0;
+	font-size: 16px;
+	font-weight: 700;
+	color: var(--text-primary);
+}
+.sm-modal-sub {
+	margin: 4px 0 0 0;
+	font-size: 12.5px;
+	color: var(--text-muted);
+	line-height: 1.6;
+}
+.sm-modal-close {
+	background: transparent;
+	border: 1px solid transparent;
+	border-radius: 8px;
+	width: 32px;
+	height: 32px;
+	font-size: 20px;
+	line-height: 1;
+	color: var(--text-secondary);
+	cursor: pointer;
+	flex-shrink: 0;
+}
+.sm-modal-close:hover:not(:disabled) {
+	background: var(--bg-subtle);
+	color: var(--text-primary);
+}
+.sm-modal-body {
+	padding: var(--sp-4) var(--sp-5);
+}
+.sm-modal-foot {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-2);
+	flex-wrap: wrap;
+	padding: var(--sp-3) var(--sp-5) var(--sp-4);
+	border-top: 1px solid var(--border-color);
+	background: var(--bg-page);
+	border-bottom-left-radius: var(--radius-card);
+	border-bottom-right-radius: var(--radius-card);
+}
+.sm-send-file-bar {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-2);
+	flex-wrap: wrap;
+	padding: 10px 12px;
+	background: var(--bg-subtle);
+	border: 1px solid var(--border-color);
+	border-radius: var(--radius-field);
+}
+.sm-send-hint {
+	margin: 10px 0 0 0;
+	font-size: 12px;
+	color: var(--text-muted);
+	line-height: 1.7;
+}
+@media (max-width: 600px) {
+	.sm-modal-backdrop {
+		padding: var(--sp-2);
+	}
+	.sm-modal-head,
+	.sm-modal-body,
+	.sm-modal-foot {
+		padding-inline: var(--sp-3);
+	}
+}
