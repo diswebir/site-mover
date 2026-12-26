@@ -24,10 +24,17 @@ class SM_Security {
 		'super_admin',
 	);
 
+	const PRIVILEGED_CAPABILITIES = array(
+		'manage_options', 'activate_plugins', 'install_plugins',
+		'edit_plugins', 'promote_users', 'delete_users', 'create_users',
+	);
+
 	const BLOCKED_EXTENSIONS = array(
-		'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'phtml', 'phar',
-		'pht', 'shtml', 'htpasswd', 'ini',
-		'sh', 'bash', 'exe', 'bat', 'cmd', 'com', 'cgi', 'pl', 'py', 'jsp', 'asp', 'aspx', 'htaccess',
+		'php', 'php1', 'php2', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'phtml', 'phtm', 'pgif',
+		'pht', 'phar', 'shtml', 'shtm', 'inc', 'htpasswd', 'ini', 'config',
+		'sh', 'bash', 'exe', 'bat', 'cmd', 'com', 'cgi', 'pl', 'py', 'jsp', 'asp', 'aspx',
+		'asa', 'asax', 'ashx', 'asmx', 'cfm', 'vbs', 'dll', 'htaccess',
+		'html', 'htm', 'xhtml', 'mhtml', 'hta', 'js', 'mjs', 'swf',
 	);
 
 	const ALLOWED_POST_STATUSES = array(
@@ -75,8 +82,8 @@ class SM_Security {
 		if ( 'N;' === $trimmed ) {
 			return null;
 		}
-		// Reject serialized objects/enums explicitly before unserializing
-		if ( preg_match( '/(^|[;{])(O|C|E):\d+:/', $trimmed ) ) {
+		// Reject serialized objects/enums explicitly before unserializing (including signed lengths)
+		if ( preg_match( '/(^|[;{])(O|C|E):[+-]?\d+:/', $trimmed ) ) {
 			return $data;
 		}
 		if ( preg_match( '/^(?:b:[01];|i:-?\d+;|d:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?;|a:\d+:|s:\d+:)/', $trimmed ) ) {
@@ -91,13 +98,16 @@ class SM_Security {
 		return $data;
 	}
 
-	private static function contains_php_object( $val ) {
+	private static function contains_php_object( $val, $depth = 0 ) {
+		if ( $depth > 32 ) {
+			return true;
+		}
 		if ( is_object( $val ) ) {
 			return true;
 		}
 		if ( is_array( $val ) ) {
 			foreach ( $val as $item ) {
-				if ( self::contains_php_object( $item ) ) {
+				if ( self::contains_php_object( $item, $depth + 1 ) ) {
 					return true;
 				}
 			}
@@ -215,7 +225,8 @@ class SM_Security {
 	}
 
 	public static function sanitize_allowed_roles( $roles, $allow_privileged = false ) {
-		$clean = array();
+		$wp_roles_obj = ( ! $allow_privileged && function_exists( 'wp_roles' ) ) ? wp_roles() : null;
+		$clean        = array();
 		foreach ( (array) $roles as $role ) {
 			$slug = sanitize_key( $role );
 			if ( '' === $slug ) {
@@ -223,6 +234,21 @@ class SM_Security {
 			}
 			if ( ! $allow_privileged && in_array( $slug, self::FORBIDDEN_DEFAULT_ROLES, true ) ) {
 				continue;
+			}
+			if ( ! $allow_privileged && is_object( $wp_roles_obj ) && method_exists( $wp_roles_obj, 'get_role' ) ) {
+				$role_obj = $wp_roles_obj->get_role( $slug );
+				if ( is_object( $role_obj ) && ! empty( $role_obj->capabilities ) && is_array( $role_obj->capabilities ) ) {
+					$has_priv = false;
+					foreach ( self::PRIVILEGED_CAPABILITIES as $cap ) {
+						if ( ! empty( $role_obj->capabilities[ $cap ] ) ) {
+							$has_priv = true;
+							break;
+						}
+					}
+					if ( $has_priv ) {
+						continue;
+					}
+				}
 			}
 			$clean[] = $slug;
 		}
@@ -237,6 +263,14 @@ class SM_Security {
 		// SEC-10: Block Multisite Super Admins even if they hold a local customer role
 		if ( is_object( $user ) && ! empty( $user->ID ) && function_exists( 'is_multisite' ) && is_multisite() && function_exists( 'is_super_admin' ) && is_super_admin( $user->ID ) ) {
 			return false;
+		}
+		// Block users directly granted privileged admin capabilities regardless of role slug
+		if ( is_object( $user ) && function_exists( 'user_can' ) ) {
+			foreach ( self::PRIVILEGED_CAPABILITIES as $cap ) {
+				if ( user_can( $user, $cap ) ) {
+					return false;
+				}
+			}
 		}
 
 		$user_roles = array();
@@ -273,16 +307,22 @@ class SM_Security {
 			if ( '..' === $seg || '.' === $seg || ( '' !== $seg && '.' === $seg[0] ) ) {
 				return false;
 			}
+			if ( $seg !== trim( $seg ) || substr( $seg, -1 ) === '.' ) {
+				return false;
+			}
 		}
 		if ( substr( $path, -1 ) === '/' ) {
 			return true;
 		}
 		$basename = basename( $path );
-		$ext      = strtolower( pathinfo( $basename, PATHINFO_EXTENSION ) );
+		if ( 'web.config' === strtolower( $basename ) ) {
+			return false;
+		}
+		$ext = strtolower( pathinfo( $basename, PATHINFO_EXTENSION ) );
 		if ( '' !== $ext && in_array( $ext, self::BLOCKED_EXTENSIONS, true ) ) {
 			return false;
 		}
-		if ( preg_match( '/\.(php\d*|phtml|phar|pht)\./i', $basename ) ) {
+		if ( preg_match( '/\.(php\d*|phps|phtml|phtm|phar|pht|pgif|shtml|shtm|cgi|asp|aspx|jsp)\./i', $basename ) ) {
 			return false;
 		}
 		return true;
@@ -332,9 +372,21 @@ class SM_Security {
 		if ( ! is_dir( $root ) ) {
 			return 0;
 		}
+		$dirs = glob( $root . '/*', GLOB_ONLYDIR );
+		if ( ! is_array( $dirs ) ) {
+			return 0;
+		}
 		$removed = 0;
 		$now     = time();
-		foreach ( (array) glob( $root . '/*', GLOB_ONLYDIR ) as $sub ) {
+		foreach ( $dirs as $sub ) {
+			// Never prune finalized scheduled backups here; SM_Scheduler::prune_scheduled_archives() owns their retention.
+			if ( file_exists( $sub . '/.sm-scheduled' ) ) {
+				continue;
+			}
+			$sched_zips = glob( $sub . '/site-mover-export-sched*.zip' );
+			if ( is_array( $sched_zips ) && ! empty( $sched_zips ) ) {
+				continue;
+			}
 			$mtime = @filemtime( $sub );
 			if ( $mtime && ( $now - $mtime ) > (int) $max_age_seconds ) {
 				if ( self::cleanup_directory( $sub ) ) {
@@ -401,37 +453,85 @@ class SM_Security {
 
 	/**
 	 * Verify whether an IPv4 or IPv6 address is strictly public (blocks RFC1918, loopback, link-local,
-	 * cloud metadata, CGNAT 100.64.0.0/10, IPv4-mapped IPv6, and reserved ranges).
+	 * cloud metadata, CGNAT 100.64.0.0/10, multicast, benchmarking, NAT64, 6to4, IPv4-mapped/compatible/translated IPv6, and reserved ranges).
 	 */
 	public static function is_public_ip( $ip ) {
 		$ip = trim( (string) $ip, " \t\n\r\0\x0B[]" );
 		if ( '' === $ip || false === filter_var( $ip, FILTER_VALIDATE_IP ) ) {
 			return false;
 		}
-		// Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
+		// Inspect packed 16-byte IPv6 addresses to unwrap embedded IPv4 and block special ranges
 		$packed = @inet_pton( $ip );
 		if ( false !== $packed && 16 === strlen( $packed ) ) {
-			if ( substr( $packed, 0, 12 ) === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" ) {
+			$prefix12 = substr( $packed, 0, 12 );
+			// Unspecified (::) and loopback (::1)
+			if ( str_repeat( "\x00", 16 ) === $packed || ( str_repeat( "\x00", 15 ) . "\x01" ) === $packed ) {
+				return false;
+			}
+			// IPv4-mapped ::ffff:0:0/96
+			if ( "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" === $prefix12 ) {
 				$mapped_v4 = @inet_ntop( substr( $packed, 12, 4 ) );
 				return false !== $mapped_v4 && self::is_public_ip( $mapped_v4 );
+			}
+			// Deprecated IPv4-compatible ::/96
+			if ( str_repeat( "\x00", 12 ) === $prefix12 ) {
+				$compat_v4 = @inet_ntop( substr( $packed, 12, 4 ) );
+				return false !== $compat_v4 && self::is_public_ip( $compat_v4 );
+			}
+			// IPv4-translated ::ffff:0:0:0/96
+			if ( "\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00" === $prefix12 ) {
+				$trans_v4 = @inet_ntop( substr( $packed, 12, 4 ) );
+				return false !== $trans_v4 && self::is_public_ip( $trans_v4 );
+			}
+			// NAT64 well-known 64:ff9b::/96
+			if ( "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00" === $prefix12 ) {
+				$nat64_v4 = @inet_ntop( substr( $packed, 12, 4 ) );
+				return false !== $nat64_v4 && self::is_public_ip( $nat64_v4 );
+			}
+			// NAT64 local-use 64:ff9b:1::/48
+			if ( "\x00\x64\xff\x9b\x00\x01" === substr( $packed, 0, 6 ) ) {
+				return false;
+			}
+			// 6to4 2002::/16
+			if ( "\x20\x02" === substr( $packed, 0, 2 ) ) {
+				$six_v4 = @inet_ntop( substr( $packed, 2, 4 ) );
+				return false !== $six_v4 && self::is_public_ip( $six_v4 );
+			}
+			$b0 = ord( $packed[0] );
+			$b1 = ord( $packed[1] );
+			// Multicast ff00::/8, link-local fe80::/10, ULA fc00::/7
+			if ( 0xff === $b0 || ( 0xfe === $b0 && ( $b1 & 0xc0 ) === 0x80 ) || ( $b0 & 0xfe ) === 0xfc ) {
+				return false;
 			}
 		}
 		if ( false === filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
 			return false;
 		}
-		// Explicitly block Carrier-Grade NAT 100.64.0.0/10 (RFC 6598) and 0.0.0.0/8
+		// Explicitly block special IPv4 ranges not always excluded by FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
 		if ( false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) {
 			$long = ip2long( $ip );
 			if ( false === $long ) {
 				return false;
 			}
 			$u = (int) sprintf( '%u', $long );
-			// 100.64.0.0 - 100.127.255.255
+			// 0.0.0.0/8
+			if ( $u <= 16777215 ) {
+				return false;
+			}
+			// 100.64.0.0/10 (RFC 6598 CGNAT)
 			if ( $u >= 1681915904 && $u <= 1686110207 ) {
 				return false;
 			}
-			// 0.0.0.0 - 0.255.255.255
-			if ( $u <= 16777215 ) {
+			// 192.0.0.0/24 (IETF Protocol Assignments)
+			if ( $u >= 3221225472 && $u <= 3221225727 ) {
+				return false;
+			}
+			// 198.18.0.0/15 (Benchmarking)
+			if ( $u >= 3323068416 && $u <= 3323199487 ) {
+				return false;
+			}
+			// 224.0.0.0/4 (Multicast & Reserved)
+			if ( $u >= 3758096384 ) {
 				return false;
 			}
 		}
@@ -439,18 +539,196 @@ class SM_Security {
 	}
 
 	/**
+	 * Check whether a canonical IPv4 or IPv6 literal belongs to cloud metadata / link-local ranges.
+	 */
+	private static function is_cloud_metadata_ip( $ip ) {
+		$ip = trim( (string) $ip, '[]' );
+		if ( false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) {
+			$long = ip2long( $ip );
+			if ( false !== $long ) {
+				$u = (int) sprintf( '%u', $long );
+				// 169.254.0.0/16 link-local or Alibaba Cloud 100.100.100.200
+				if ( ( $u >= 2851995648 && $u <= 2852061183 ) || '100.100.100.200' === $ip ) {
+					return true;
+				}
+			}
+			return false;
+		}
+		if ( false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) {
+			$packed = @inet_pton( $ip );
+			if ( false !== $packed && 16 === strlen( $packed ) ) {
+				$ec2_meta = @inet_pton( 'fd00:ec2::254' );
+				if ( false !== $ec2_meta && $packed === $ec2_meta ) {
+					return true;
+				}
+				// fe80::/10 link-local
+				if ( 0xfe === ord( $packed[0] ) && ( ord( $packed[1] ) & 0xc0 ) === 0x80 ) {
+					return true;
+				}
+				// IPv4-mapped ::ffff:0:0/96
+				if ( "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" === substr( $packed, 0, 12 ) ) {
+					$mapped_v4 = @inet_ntop( substr( $packed, 12, 4 ) );
+					if ( false !== $mapped_v4 ) {
+						return self::is_cloud_metadata_ip( $mapped_v4 );
+					}
+				}
+				// NAT64 well-known prefix 64:ff9b::/96
+				if ( "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00" === substr( $packed, 0, 12 ) ) {
+					$nat64_v4 = @inet_ntop( substr( $packed, 12, 4 ) );
+					if ( false !== $nat64_v4 ) {
+						return self::is_cloud_metadata_ip( $nat64_v4 );
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Strictly block cloud instance metadata endpoints & link-local addresses
+	 * EVEN when allow_local_sync or allow_local_webhook opt-in is enabled.
+	 */
+	public static function is_cloud_metadata_url( $url ) {
+		$url = trim( (string) $url );
+		if ( '' === $url ) {
+			return false;
+		}
+		if ( false !== strpos( $url, '\\' ) || preg_match( '/[\x00-\x1F\x7F]/', $url ) ) {
+			return true;
+		}
+		$parts = @parse_url( $url );
+		if ( ! is_array( $parts ) || empty( $parts['host'] ) ) {
+			return false;
+		}
+		if ( isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
+			return true;
+		}
+		$raw_host = trim( (string) $parts['host'], '[]' );
+		if ( false !== strpos( $raw_host, '%' ) ) {
+			return true;
+		}
+		$host          = rtrim( strtolower( $raw_host ), '.' );
+		$blocked_hosts = array(
+			'169.254.169.254',
+			'169.254.170.2',
+			'100.100.100.200',
+			'fd00:ec2::254',
+			'metadata.google.internal',
+			'metadata.goog',
+			'metadata',
+		);
+		if ( in_array( $host, $blocked_hosts, true ) || substr( $host, -25 ) === '.metadata.google.internal' ) {
+			return true;
+		}
+		if ( false !== filter_var( $host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) || false !== filter_var( $host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) {
+			return self::is_cloud_metadata_ip( $host );
+		}
+		// Reject obfuscated numeric IPv4 notations (octal, hex, decimal, shorthand) even in local mode
+		if ( preg_match( '/^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)){0,3}$/i', $host ) ) {
+			return true;
+		}
+		if ( in_array( $host, array( 'localhost', 'localhost.localdomain' ), true ) || substr( $host, -6 ) === '.local' || substr( $host, -10 ) === '.localhost' ) {
+			return false;
+		}
+		if ( function_exists( 'gethostbynamel' ) ) {
+			$v4_list = @gethostbynamel( $host );
+			if ( is_array( $v4_list ) ) {
+				foreach ( $v4_list as $ip ) {
+					if ( self::is_cloud_metadata_ip( $ip ) ) {
+						return true;
+					}
+				}
+			}
+		}
+		if ( function_exists( 'dns_get_record' ) && defined( 'DNS_AAAA' ) ) {
+			$aaaa = @dns_get_record( $host, DNS_AAAA );
+			if ( is_array( $aaaa ) ) {
+				foreach ( $aaaa as $rec ) {
+					if ( ! empty( $rec['ipv6'] ) && self::is_cloud_metadata_ip( $rec['ipv6'] ) ) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Determine whether a user (object or ID) holds a forbidden role or any privileged capability,
+	 * including custom roles granted admin-level capabilities.
+	 */
+	public static function is_privileged_user( $user ) {
+		$uid  = 0;
+		$uobj = null;
+		if ( is_numeric( $user ) ) {
+			$uid = (int) $user;
+			if ( $uid <= 0 ) {
+				return false;
+			}
+			if ( function_exists( 'get_userdata' ) ) {
+				$uobj = get_userdata( $uid );
+			} elseif ( function_exists( 'get_user_by' ) ) {
+				$uobj = get_user_by( 'id', $uid );
+			}
+		} elseif ( is_object( $user ) ) {
+			$uobj = $user;
+			$uid  = isset( $user->ID ) ? (int) $user->ID : 0;
+		}
+		if ( ! is_object( $uobj ) ) {
+			return false;
+		}
+		if ( $uid > 0 && function_exists( 'is_super_admin' ) && is_super_admin( $uid ) ) {
+			return true;
+		}
+		$roles = isset( $uobj->roles ) ? (array) $uobj->roles : array();
+		if ( ! empty( array_intersect( $roles, self::FORBIDDEN_DEFAULT_ROLES ) ) ) {
+			return true;
+		}
+		$allcaps = isset( $uobj->allcaps ) && is_array( $uobj->allcaps ) ? $uobj->allcaps : array();
+		$caps    = isset( $uobj->caps ) && is_array( $uobj->caps ) ? $uobj->caps : array();
+		foreach ( self::PRIVILEGED_CAPABILITIES as $cap ) {
+			if ( ! empty( $allcaps[ $cap ] ) || ! empty( $caps[ $cap ] ) ) {
+				return true;
+			}
+			if ( function_exists( 'user_can' ) && user_can( $uobj, $cap ) ) {
+				return true;
+			}
+		}
+		if ( ! empty( $roles ) && function_exists( 'wp_roles' ) ) {
+			$wp_roles = wp_roles();
+			if ( is_object( $wp_roles ) && method_exists( $wp_roles, 'get_role' ) ) {
+				foreach ( $roles as $r ) {
+					$role_obj = $wp_roles->get_role( (string) $r );
+					if ( is_object( $role_obj ) && isset( $role_obj->capabilities ) && is_array( $role_obj->capabilities ) ) {
+						foreach ( self::PRIVILEGED_CAPABILITIES as $cap ) {
+							if ( ! empty( $role_obj->capabilities[ $cap ] ) ) {
+								return true;
+							}
+						}
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Anti-SSRF validator: allows only public http/https URLs on standard web ports
-	 * (blocks localhost, RFC1918, CGNAT, link-local, IPv6 AAAA private records, shorthand IPs & non-web ports).
+	 * (blocks localhost, userinfo, backslashes, trailing dots, cloud metadata, RFC1918, CGNAT,
+	 * IPv6 special ranges, obfuscated IPs, non-web ports, and fails closed on DNS failure).
 	 */
 	public static function is_safe_remote_url( $url ) {
-		$url    = trim( (string) $url );
-		$parts  = @parse_url( $url );
-		if ( ! is_array( $parts ) ) {
+		$url = trim( (string) $url );
+		if ( '' === $url || false !== strpos( $url, '\\' ) || preg_match( '/[\x00-\x1F\x7F]/', $url ) ) {
+			return false;
+		}
+		$parts = @parse_url( $url );
+		if ( ! is_array( $parts ) || isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
 			return false;
 		}
 		$scheme = isset( $parts['scheme'] ) ? strtolower( (string) $parts['scheme'] ) : '';
-		$host   = isset( $parts['host'] ) ? strtolower( trim( (string) $parts['host'], '[]' ) ) : '';
-		if ( ! in_array( $scheme, array( 'http', 'https' ), true ) || '' === $host ) {
+		$host   = isset( $parts['host'] ) ? rtrim( strtolower( trim( (string) $parts['host'], '[]' ) ), '.' ) : '';
+		if ( ! in_array( $scheme, array( 'http', 'https' ), true ) || '' === $host || false !== strpos( $host, '%' ) ) {
 			return false;
 		}
 		// Block non-standard internal service ports (e.g. Redis 6379, MySQL 3306, SSH 22)
@@ -460,24 +738,29 @@ class SM_Security {
 				return false;
 			}
 		}
+		if ( self::is_cloud_metadata_url( $url ) ) {
+			return false;
+		}
 		if ( in_array( $host, array( 'localhost', 'localhost.localdomain', '127.0.0.1', '::1', '0.0.0.0', '::', 'metadata.google.internal' ), true )
 			|| substr( $host, -6 ) === '.local'
 			|| substr( $host, -9 ) === '.internal'
 			|| substr( $host, -10 ) === '.localhost' ) {
 			return false;
 		}
-		// Reject decimal/octal/hex/shorthand numeric IP obfuscation (e.g. 2130706433, 0177.0.0.1, 0x7f000001, 127.1, 10.0.1)
-		if ( ctype_digit( $host ) || preg_match( '/^0x[0-9a-f]+$/i', $host ) || preg_match( '/^(?:0[0-7]+|0x[0-9a-f]+|\d+)(?:\.(?:0[0-7]+|0x[0-9a-f]+|\d+)){1,2}$/i', $host ) || preg_match( '/(?:^|\.)0[0-7]+(?:\.|$)/', $host ) ) {
-			return false;
-		}
-		// Direct IP check (IPv4 & IPv6 including IPv4-mapped & CGNAT)
+		// Direct IP check (IPv4 & IPv6 including IPv4-mapped, NAT64, 6to4 & CGNAT)
 		if ( false !== filter_var( $host, FILTER_VALIDATE_IP ) ) {
 			return self::is_public_ip( $host );
 		}
-		// Resolve IPv4 A records & IPv6 AAAA records to block internal-pointing DNS domains
+		// Reject decimal/octal/hex/shorthand/4-octet mixed-radix numeric IP obfuscation (e.g. 2130706433, 0177.0.0.1, 0x7f.0.0.1, 127.1, 169.254.169.0xfe)
+		if ( preg_match( '/^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$/i', $host ) ) {
+			return false;
+		}
+		// Resolve IPv4 A & IPv6 AAAA records and fail closed if nothing resolves or any IP is non-public
+		$resolved_any = false;
 		if ( function_exists( 'gethostbynamel' ) ) {
 			$ips = @gethostbynamel( $host );
-			if ( is_array( $ips ) ) {
+			if ( is_array( $ips ) && ! empty( $ips ) ) {
+				$resolved_any = true;
 				foreach ( $ips as $ip ) {
 					if ( ! self::is_public_ip( $ip ) ) {
 						return false;
@@ -485,9 +768,21 @@ class SM_Security {
 				}
 			}
 		}
+		if ( ! $resolved_any && function_exists( 'dns_get_record' ) && defined( 'DNS_A' ) ) {
+			$arecs = @dns_get_record( $host, DNS_A );
+			if ( is_array( $arecs ) && ! empty( $arecs ) ) {
+				$resolved_any = true;
+				foreach ( $arecs as $rec ) {
+					if ( empty( $rec['ip'] ) || ! self::is_public_ip( $rec['ip'] ) ) {
+						return false;
+					}
+				}
+			}
+		}
 		if ( function_exists( 'dns_get_record' ) && defined( 'DNS_AAAA' ) ) {
 			$aaaa = @dns_get_record( $host, DNS_AAAA );
-			if ( is_array( $aaaa ) ) {
+			if ( is_array( $aaaa ) && ! empty( $aaaa ) ) {
+				$resolved_any = true;
 				foreach ( $aaaa as $rec ) {
 					if ( ! empty( $rec['ipv6'] ) && ! self::is_public_ip( $rec['ipv6'] ) ) {
 						return false;
@@ -495,7 +790,7 @@ class SM_Security {
 				}
 			}
 		}
-		return true;
+		return $resolved_any;
 	}
 
 	/**

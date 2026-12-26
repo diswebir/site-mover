@@ -46,7 +46,7 @@ class SM_Media_Filter {
 			}
 		}
 
-		if ( empty( $original ) && function_exists( 'get_attached_file' ) ) {
+		if ( ( empty( $original ) || ! file_exists( (string) $original ) ) && function_exists( 'get_attached_file' ) ) {
 			$original = get_attached_file( $attachment_id );
 		}
 
@@ -134,13 +134,22 @@ class SM_Media_Filter {
 
 		$abs_path = $basedir . '/' . $rel_path;
 
-		// Strip chained WP intermediate suffixes (e.g. -scaled-300x200, -e123456789-300x200, -300x200, -scaled, -rotated) if true original exists
-		if ( preg_match( '/((?:-e\d+)?(?:-(?:scaled|rotated))?(?:-\d{2,5}x\d{2,5})?)(\.[a-zA-Z0-9]{2,5})$/i', $rel_path, $sm ) && '' !== $sm[1] ) {
-			$candidate_rel = preg_replace( '/(?:-e\d+)?(?:-(?:scaled|rotated))?(?:-\d{2,5}x\d{2,5})?(\.[a-zA-Z0-9]{2,5})$/i', '$1', $rel_path );
-			$candidate_abs = $basedir . '/' . $candidate_rel;
-			if ( file_exists( $candidate_abs ) && is_file( $candidate_abs ) ) {
-				$rel_path = $candidate_rel;
-				$abs_path = $candidate_abs;
+		// Strip intermediate suffixes progressively: WxH thumbnail first (recovers -scaled master),
+		// then -e<ts>/-scaled/-rotated to upgrade to unscaled original if present on disk.
+		if ( preg_match( '/-\d{2,5}x\d{2,5}(\.[a-zA-Z0-9]{2,5})$/i', $rel_path ) ) {
+			$no_size_rel = preg_replace( '/-\d{2,5}x\d{2,5}(\.[a-zA-Z0-9]{2,5})$/i', '$1', $rel_path );
+			$no_size_abs = $basedir . '/' . $no_size_rel;
+			if ( file_exists( $no_size_abs ) && is_file( $no_size_abs ) ) {
+				$rel_path = $no_size_rel;
+				$abs_path = $no_size_abs;
+			}
+		}
+		if ( preg_match( '/(?:-e\d+)?(?:-(?:scaled|rotated))?(?:-\d{2,5}x\d{2,5})?(\.[a-zA-Z0-9]{2,5})$/i', $rel_path ) ) {
+			$orig_rel = preg_replace( '/(?:-e\d+)?(?:-(?:scaled|rotated))?(?:-\d{2,5}x\d{2,5})?(\.[a-zA-Z0-9]{2,5})$/i', '$1', $rel_path );
+			$orig_abs = $basedir . '/' . $orig_rel;
+			if ( $orig_rel !== $rel_path && file_exists( $orig_abs ) && is_file( $orig_abs ) ) {
+				$rel_path = $orig_rel;
+				$abs_path = $orig_abs;
 			}
 		}
 
@@ -156,7 +165,7 @@ class SM_Media_Filter {
 	}
 
 	/**
-	 * Extract attachment IDs embedded inside Gutenberg blocks ("id":123, "ids":[1,2]) and [gallery ids="..."] shortcodes.
+	 * Extract attachment IDs embedded inside Gutenberg blocks ("id":123, gallery "ids":[1,2]) and [gallery ids="..."] shortcodes.
 	 */
 	public function extract_attachment_ids_from_html( $html ) {
 		if ( ! is_string( $html ) || '' === $html ) {
@@ -171,10 +180,14 @@ class SM_Media_Filter {
 				}
 			}
 		}
-		// Gutenberg gallery "ids":[12,34]
-		if ( preg_match_all( '/"ids"\s*:\s*\[([0-9,\s]+)\]/i', $html, $m2 ) ) {
-			foreach ( $m2[1] as $list ) {
-				$ids = array_merge( $ids, array_map( 'intval', explode( ',', $list ) ) );
+		// Gutenberg gallery "ids":[12,34] strictly inside wp:gallery blocks
+		if ( preg_match_all( '/<!--\s*wp:gallery\s+\{(.*?)\}\s*(?:\/)?-->/is', $html, $gblocks ) ) {
+			foreach ( $gblocks[1] as $gjson ) {
+				if ( preg_match_all( '/"ids"\s*:\s*\[([0-9,\s]+)\]/i', $gjson, $m2 ) ) {
+					foreach ( $m2[1] as $list ) {
+						$ids = array_merge( $ids, array_map( 'intval', explode( ',', $list ) ) );
+					}
+				}
 			}
 		}
 		// Classic [gallery ids="12,34,56"] shortcode
@@ -204,27 +217,53 @@ class SM_Media_Filter {
 		if ( ! is_string( $html ) || '' === $html ) {
 			return array();
 		}
-		$urls = array();
+		$urls        = array();
+		$custom_path = '';
+		if ( function_exists( 'wp_upload_dir' ) ) {
+			$uinfo = wp_upload_dir();
+			if ( ! empty( $uinfo['baseurl'] ) ) {
+				$bp = rtrim( (string) parse_url( $uinfo['baseurl'], PHP_URL_PATH ), '/' );
+				if ( '' !== $bp && '/wp-content/uploads' !== strtolower( $bp ) ) {
+					$custom_path = $bp . '/';
+				}
+			}
+		}
+		$path_alt = '\/uploads\/' . ( '' !== $custom_path ? '|' . preg_quote( $custom_path, '/' ) : '' );
+		$json_alt = '(?:wp-content\\\\?\/)?uploads\\\\?\/' . ( '' !== $custom_path ? '|' . str_replace( '/', '\\\\?\/', preg_quote( ltrim( $custom_path, '/' ), '/' ) ) : '' );
+
 		// MED-01 & MED-02: src, href, data-src, data-lazy-src, data-bg, data-original + srcset
-		if ( preg_match_all( '/(?:src|href|data-src|data-lazy-src|data-bg|data-original)\s*=\s*["\']([^"\']*\/uploads\/[^"\']+)["\']/i', $html, $m1 ) ) {
+		if ( preg_match_all( '/(?:src|href|data-src|data-lazy-src|data-bg|data-original)\s*=\s*["\']([^"\']*(?:' . $path_alt . ')[^"\']+)["\']/i', $html, $m1 ) ) {
 			$urls = array_merge( $urls, $m1[1] );
 		}
 		if ( preg_match_all( '/srcset\s*=\s*["\']([^"\']+)["\']/i', $html, $m_ss ) ) {
 			foreach ( $m_ss[1] as $ss_val ) {
 				foreach ( explode( ',', $ss_val ) as $entry ) {
 					$parts = preg_split( '/\s+/', trim( $entry ) );
-					if ( ! empty( $parts[0] ) && stripos( $parts[0], '/uploads/' ) !== false ) {
+					if ( ! empty( $parts[0] ) && ( stripos( $parts[0], '/uploads/' ) !== false || ( '' !== $custom_path && stripos( $parts[0], $custom_path ) !== false ) ) ) {
 						$urls[] = $parts[0];
 					}
 				}
 			}
 		}
-		if ( preg_match_all( '/url\(\s*["\']?([^"\')]*\/(?:wp-content\/)?uploads\/[^"\')]+)["\']?\s*\)/i', $html, $m2 ) ) {
+		if ( preg_match_all( '/url\(\s*["\']?([^"\')]*(?:\/(?:wp-content\/)?uploads\/' . ( '' !== $custom_path ? '|' . preg_quote( $custom_path, '/' ) : '' ) . ')[^"\')]+)["\']?\s*\)/i', $html, $m2 ) ) {
 			$urls = array_merge( $urls, $m2[1] );
 		}
-		if ( preg_match_all( '/"(?:url|mediaUrl|src)"\s*:\s*"([^"]*\\\\?\/(?:wp-content\\\\?\/)?uploads\\\\?\/[^"]+)"/i', $html, $m3 ) ) {
+		if ( preg_match_all( '/"(?:url|mediaUrl|src)"\s*:\s*"([^"]*\\\\?\/(?:' . $json_alt . ')[^"]+)"/i', $html, $m3 ) ) {
 			foreach ( $m3[1] as $raw ) {
 				$urls[] = str_replace( '\\/', '/', $raw );
+			}
+		}
+		$bare_path_alt = '/uploads/' . ( '' !== $custom_path ? '|' . preg_quote( $custom_path, '#' ) : '' );
+		$trimmed_html  = trim( $html );
+		if ( '' !== $trimmed_html && ! preg_match( '/[\s"\'<>]/', $trimmed_html ) && preg_match( '#' . $bare_path_alt . '#i', $trimmed_html ) ) {
+			$urls[] = $trimmed_html;
+		}
+		if ( preg_match_all( '#https?://[^\s"\'<>()\\\\]+(?:' . $bare_path_alt . ')[^\s"\'<>()\\\\]+#i', $html, $m_bare ) ) {
+			foreach ( $m_bare[0] as $bu ) {
+				$bu = rtrim( $bu, '.,;:]})' );
+				if ( '' !== $bu ) {
+					$urls[] = $bu;
+				}
 			}
 		}
 		return array_values( array_unique( $urls ) );
@@ -254,7 +293,7 @@ class SM_Media_Filter {
 				continue;
 			}
 			$rel = $this->compute_relative_upload_path( $abs, $basedir, $att_id );
-			$key = strtolower( $rel );
+			$key = ( '\\' === DIRECTORY_SEPARATOR ) ? strtolower( $rel ) : $rel;
 			if ( ! isset( $records[ $key ] ) ) {
 				$records[ $key ] = array(
 					'old_attachment_id'  => $att_id,
@@ -310,7 +349,7 @@ class SM_Media_Filter {
 				if ( ! $resolved ) {
 					continue;
 				}
-				$key = strtolower( $resolved['rel_path'] );
+				$key = ( '\\' === DIRECTORY_SEPARATOR ) ? strtolower( $resolved['rel_path'] ) : $resolved['rel_path'];
 				if ( ! isset( $records[ $key ] ) ) {
 					$records[ $key ] = array(
 						'old_attachment_id'  => 0,

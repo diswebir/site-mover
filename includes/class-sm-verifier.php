@@ -61,9 +61,9 @@ class SM_Verifier {
 		$importer       = new SM_Importer();
 
 		foreach ( (array) $source_users as $su ) {
-			// Skip source users whose roles were intentionally excluded by import_roles selection
+			// Skip source users whose roles were intentionally excluded by import_roles selection (including role-less users)
 			$src_roles = isset( $su['roles'] ) ? (array) $su['roles'] : array();
-			if ( ! empty( $src_roles ) && ! SM_Security::is_user_eligible_for_migration( (object) array( 'roles' => $src_roles ), $allowed_roles ) ) {
+			if ( ! SM_Security::is_user_eligible_for_migration( (object) array( 'roles' => $src_roles ), $allowed_roles ) ) {
 				continue;
 			}
 			$email  = sanitize_email( isset( $su['user_email'] ) ? $su['user_email'] : '' );
@@ -185,9 +185,11 @@ class SM_Verifier {
 		$broken_thumbs  = array();
 		$leftover_urls  = array();
 		$checked_posts  = 0;
-		$src_host       = strtolower( preg_replace( '/^www\./i', '', (string) parse_url( (string) $source_site, PHP_URL_HOST ) ) );
-		$dest_host      = function_exists( 'site_url' ) ? strtolower( preg_replace( '/^www\./i', '', (string) parse_url( (string) site_url(), PHP_URL_HOST ) ) ) : '';
+		$src_host       = strtolower( (string) preg_replace( '/^www\./i', '', (string) parse_url( (string) $source_site, PHP_URL_HOST ) ) );
+		$dest_host      = function_exists( 'site_url' ) ? strtolower( (string) preg_replace( '/^www\./i', '', (string) parse_url( (string) site_url(), PHP_URL_HOST ) ) ) : '';
 		$check_domain   = ( $remap_urls_enabled && '' !== $src_host && '' !== $dest_host && $src_host !== $dest_host );
+		$upload_baseurl = function_exists( 'wp_upload_dir' ) ? (string) ( isset( wp_upload_dir()['baseurl'] ) ? wp_upload_dir()['baseurl'] : '' ) : '';
+		$norm_base      = (string) preg_replace( '#^https?://#i', '', $upload_baseurl );
 
 		$sample_ids = array_slice( array_values( array_unique( array_filter( array_map( 'intval', (array) $imported_post_ids ) ) ) ), 0, 300 );
 		foreach ( $sample_ids as $pid ) {
@@ -201,13 +203,32 @@ class SM_Verifier {
 				if ( $tid > 0 ) {
 					$att_file = function_exists( 'get_attached_file' ) ? get_attached_file( $tid ) : '';
 					$att_post = function_exists( 'get_post' ) ? get_post( $tid ) : null;
-					if ( ! $att_post && ( ! $att_file || ! file_exists( $att_file ) ) ) {
+					$broken   = false;
+					if ( is_object( $att_post ) && ( ( isset( $att_post->post_type ) && 'attachment' !== $att_post->post_type ) || ( isset( $att_post->post_status ) && 'trash' === $att_post->post_status ) ) ) {
+						$broken = true;
+					} elseif ( ! is_object( $att_post ) && ( ! $att_file || ! file_exists( $att_file ) ) ) {
+						$broken = true;
+					} elseif ( is_object( $att_post ) && function_exists( 'get_attached_file' ) ) {
+						$file_missing = ( ! is_string( $att_file ) || '' === $att_file || ! file_exists( $att_file ) );
+						if ( $file_missing ) {
+							$att_url  = function_exists( 'wp_get_attachment_url' ) ? (string) wp_get_attachment_url( $tid ) : '';
+							$norm_att = (string) preg_replace( '#^https?://#i', '', $att_url );
+							if ( '' === $att_url || ( '' !== $norm_base && 0 === stripos( $norm_att, $norm_base ) ) ) {
+								$broken = true;
+							}
+						}
+					}
+					if ( $broken ) {
 						$broken_thumbs[] = $pid;
 					}
 				}
 			}
-			if ( $check_domain && isset( $post->post_content ) && stripos( (string) $post->post_content, $src_host ) !== false ) {
-				$leftover_urls[] = $pid;
+			if ( $check_domain ) {
+				$scan_blob    = ( isset( $post->post_content ) ? (string) $post->post_content : '' ) . "\n" . ( isset( $post->post_excerpt ) ? (string) $post->post_excerpt : '' );
+				$host_pattern = '#(?:https?:)?(?:\\\\/|/){2}(?:www\.)?' . preg_quote( $src_host, '#' ) . '(?:[:/\\\\?\#"\'\s<)]|$)#i';
+				if ( '' !== trim( $scan_blob ) && preg_match( $host_pattern, $scan_blob ) ) {
+					$leftover_urls[] = $pid;
+				}
 			}
 		}
 

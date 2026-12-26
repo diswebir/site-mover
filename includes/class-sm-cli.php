@@ -99,7 +99,7 @@ class SM_CLI {
 
 		$is_json = isset( $assoc_args['format'] ) && 'json' === $assoc_args['format'];
 		if ( ! $is_json ) {
-			WP_CLI::line( 'Starting Site Mover v7.0.0 export...' );
+			WP_CLI::line( 'Starting Site Mover v' . ( defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1' ) . ' export...' );
 		}
 		$exporter = new SM_Exporter();
 		$result   = $exporter->build_export_zip( $options );
@@ -187,13 +187,27 @@ class SM_CLI {
 			WP_CLI::error( isset( $result['error'] ) ? $result['error'] : 'Import failed.' );
 		}
 
+		if ( $dry_run && ! empty( $result['job_id'] ) ) {
+			$upload_dir = wp_upload_dir();
+			$safe_jid   = sanitize_key( (string) $result['job_id'] );
+			if ( '' !== $safe_jid && ! empty( $upload_dir['basedir'] ) ) {
+				$dry_ws = rtrim( SM_Security::normalize_path( $upload_dir['basedir'] ), '/' ) . '/site-mover-tmp/' . $safe_jid;
+				if ( is_dir( $dry_ws ) ) {
+					SM_Security::cleanup_directory( $dry_ws );
+				}
+			}
+		}
+
 		if ( ! empty( $assoc_args['export-redirects'] ) && ! empty( $result['redirects'] ) ) {
-			$rmap = new SM_Redirects();
+			$rmap     = new SM_Redirects();
 			$rmap->load_rules( $result['redirects'] );
-			$exp  = $rmap->export_format( (string) $assoc_args['export-redirects'] );
+			$exp      = $rmap->export_format( (string) $assoc_args['export-redirects'] );
 			$out_path = dirname( $file ) . '/site-mover-redirects-' . gmdate( 'Ymd-His' ) . '.' . $exp['ext'];
-			@file_put_contents( $out_path, $exp['content'], LOCK_EX );
-			$result['redirects_file'] = $out_path;
+			if ( false === @file_put_contents( $out_path, $exp['content'], LOCK_EX ) ) {
+				WP_CLI::warning( 'Failed to write 301 redirects file: ' . $out_path );
+			} else {
+				$result['redirects_file'] = $out_path;
+			}
 		}
 
 		if ( $is_json ) {
@@ -390,12 +404,20 @@ class SM_CLI {
 	 */
 	public function sync_retry( $args = array(), $assoc_args = array() ) {
 		$respect = self::parse_bool_flag( $assoc_args, 'respect-backoff', false );
-		if ( isset( $assoc_args['allow-local'] ) ) {
-			$allow = self::parse_bool_flag( $assoc_args, 'allow-local', false );
-			add_filter( 'sm_sync_allow_local_targets', function () use ( $allow ) { return $allow; }, 999 );
+		$filter  = null;
+		if ( isset( $assoc_args['allow-local'] ) && function_exists( 'add_filter' ) ) {
+			$allow  = self::parse_bool_flag( $assoc_args, 'allow-local', false );
+			$filter = function () use ( $allow ) { return $allow; };
+			add_filter( 'sm_sync_allow_local_targets', $filter, 999 );
 		}
-		$engine = new SM_Sync_Engine();
-		$res    = $engine->retry_failed_queue( $respect );
+		try {
+			$engine = new SM_Sync_Engine();
+			$res    = $engine->retry_failed_queue( $respect );
+		} finally {
+			if ( null !== $filter && function_exists( 'remove_filter' ) ) {
+				remove_filter( 'sm_sync_allow_local_targets', $filter, 999 );
+			}
+		}
 		WP_CLI::success( isset( $res['message'] ) ? $res['message'] : 'Retry complete.' );
 	}
 }

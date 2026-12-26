@@ -16,23 +16,26 @@ class SM_Health_Check {
 	/**
 	 * Convert PHP shorthand size strings (e.g. 256M, 1G, -1) to megabytes.
 	 */
-	public static function parse_size_mb( $val ) {
+	public static function parse_size_mb( $val, $zero_is_unlimited = false ) {
 		$val = trim( (string) $val );
-		if ( '-1' === $val || '' === $val ) {
+		if ( '-1' === $val || '' === $val || ( $zero_is_unlimited && '0' === $val ) ) {
 			return -1;
 		}
-		$unit = strtolower( substr( $val, -1 ) );
-		$num  = (float) $val;
-		if ( 'g' === $unit ) {
-			return $num * 1024;
+		if ( preg_match( '/^([\d.]+)\s*([gmk])?b?$/i', $val, $m ) ) {
+			$num  = (float) $m[1];
+			$unit = isset( $m[2] ) ? strtolower( $m[2] ) : '';
+			if ( 'g' === $unit ) {
+				return $num * 1024;
+			}
+			if ( 'm' === $unit ) {
+				return $num;
+			}
+			if ( 'k' === $unit ) {
+				return $num / 1024;
+			}
+			return $num / 1048576;
 		}
-		if ( 'm' === $unit ) {
-			return $num;
-		}
-		if ( 'k' === $unit ) {
-			return $num / 1024;
-		}
-		return $num / 1048576;
+		return ( (float) $val ) / 1048576;
 	}
 
 	/**
@@ -49,6 +52,8 @@ class SM_Health_Check {
 		$max_exec     = (int) ini_get( 'max_execution_time' );
 		$upload_max   = (string) ini_get( 'upload_max_filesize' );
 		$post_max     = (string) ini_get( 'post_max_size' );
+		$upload_mb    = self::parse_size_mb( $upload_max, true );
+		$post_mb      = self::parse_size_mb( $post_max, true );
 
 		$free_bytes = ( '' !== $upload_dir && is_dir( $upload_dir ) && function_exists( 'disk_free_space' ) ) ? @disk_free_space( $upload_dir ) : false;
 		$free_gb    = false !== $free_bytes ? round( $free_bytes / 1073741824, 2 ) : null;
@@ -67,6 +72,12 @@ class SM_Health_Check {
 		$permalinks  = function_exists( 'get_option' ) ? (string) get_option( 'permalink_structure', '' ) : '';
 		$input_vars  = (int) ini_get( 'max_input_vars' );
 		$ext_cache   = function_exists( 'wp_using_ext_object_cache' ) && wp_using_ext_object_cache();
+		$http_ext_blocked = defined( 'WP_HTTP_BLOCK_EXTERNAL' ) && WP_HTTP_BLOCK_EXTERNAL;
+		$sync_ready  = function_exists( 'hash_hmac' )
+			&& in_array( 'sha256', hash_algos(), true )
+			&& function_exists( 'wp_remote_post' )
+			&& ( extension_loaded( 'curl' ) || (bool) ini_get( 'allow_url_fopen' ) )
+			&& ! $http_ext_blocked;
 
 		return array(
 			'php_version'     => array(
@@ -111,8 +122,8 @@ class SM_Health_Check {
 			),
 			'max_exec_time'   => array(
 				'label'  => 'زمان اجرای PHP (max_execution_time)',
-				'value'  => 0 === $max_exec ? 'نامحدود (0)' : $max_exec . ' ثانیه',
-				'passed' => ( 0 === $max_exec || $max_exec >= 60 ),
+				'value'  => $max_exec <= 0 ? 'نامحدود (' . $max_exec . ')' : $max_exec . ' ثانیه',
+				'passed' => ( $max_exec <= 0 || $max_exec >= 60 ),
 			),
 			'max_input_vars'  => array(
 				'label'  => 'سقف فیلدهای فرم (max_input_vars)',
@@ -122,7 +133,7 @@ class SM_Health_Check {
 			'upload_limits'   => array(
 				'label'  => 'سقف آپلود (upload / post_max)',
 				'value'  => $upload_max . ' / ' . $post_max,
-				'passed' => ( self::parse_size_mb( $upload_max ) >= 32 || self::parse_size_mb( $upload_max ) < 0 ),
+				'passed' => ( ( $upload_mb < 0 || $upload_mb >= 32 ) && ( $post_mb < 0 || $post_mb >= 32 ) ),
 			),
 			'disk_free_space' => array(
 				'label'  => 'فضای آزاد دیسک هاست',
@@ -131,8 +142,8 @@ class SM_Health_Check {
 			),
 			'upload_writable' => array(
 				'label'  => 'دسترسی نوشتن در پوشه Uploads',
-				'value'  => ( '' !== $upload_dir && is_writable( $upload_dir ) ) ? 'قابل نوشتن' : 'غیرقابل نوشتن',
-				'passed' => ( '' !== $upload_dir && is_writable( $upload_dir ) ),
+				'value'  => ( empty( $upload['error'] ) && '' !== $upload_dir && is_writable( $upload_dir ) ) ? 'قابل نوشتن' : 'غیرقابل نوشتن',
+				'passed' => ( empty( $upload['error'] ) && '' !== $upload_dir && is_writable( $upload_dir ) ),
 			),
 			'rest_permalinks' => array(
 				'label'  => 'پیوندهای یکتا و آمادگی REST API',
@@ -151,8 +162,8 @@ class SM_Health_Check {
 			),
 			'live_sync_crypto' => array(
 				'label'  => 'آمادگی اتصال زنده (HMAC-SHA256 / cURL)',
-				'value'  => ( function_exists( 'hash_hmac' ) && function_exists( 'wp_remote_post' ) ) ? 'فعال و آماده' : 'ناقص',
-				'passed' => ( function_exists( 'hash_hmac' ) && function_exists( 'wp_remote_post' ) ),
+				'value'  => $http_ext_blocked ? 'مسدود (WP_HTTP_BLOCK_EXTERNAL)' : ( $sync_ready ? 'فعال و آماده' : 'ناقص' ),
+				'passed' => $sync_ready,
 			),
 		);
 	}

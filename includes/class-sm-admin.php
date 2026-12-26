@@ -69,7 +69,7 @@ class SM_Admin {
 	}
 
 	public function enqueue_assets( $hook ) {
-		if ( '' !== $this->hook_suffix && $this->hook_suffix !== $hook ) {
+		if ( empty( $this->hook_suffix ) || $this->hook_suffix !== $hook ) {
 			return;
 		}
 		wp_enqueue_style( 'sm-admin-css', SM_PLUGIN_URL . 'assets/css/admin.css', array(), SM_VERSION );
@@ -77,6 +77,7 @@ class SM_Admin {
 		wp_localize_script( 'sm-admin-js', 'SM_Ajax', array(
 			'ajax_url' => admin_url( 'admin-ajax.php' ),
 			'nonce'    => wp_create_nonce( 'sm_admin_nonce' ),
+			'profiles' => array_values( SM_Profiles::get_all() ),
 		) );
 	}
 
@@ -88,7 +89,8 @@ class SM_Admin {
 			return array();
 		}
 		$files = array();
-		foreach ( (array) glob( $inbox_dir . '/*.zip' ) as $path ) {
+		$globs = glob( $inbox_dir . '/*.zip' );
+		foreach ( is_array( $globs ) ? $globs : array() as $path ) {
 			if ( is_file( $path ) && is_readable( $path ) ) {
 				$sz_mb   = round( (float) filesize( $path ) / 1048576, 2 );
 				$files[] = array( 'name' => basename( $path ), 'label' => basename( $path ) . ' (' . $sz_mb . ' MB)' );
@@ -106,15 +108,17 @@ class SM_Admin {
 		$basedir   = rtrim( SM_Security::normalize_path( $upload['basedir'] ), '/' );
 		$tmp_root  = $basedir . '/site-mover-tmp';
 		$inbox_dir = $basedir . '/site-mover-inbox';
-		$nonce     = function_exists( 'wp_create_nonce' ) ? wp_create_nonce( 'sm_admin_nonce' ) : '';
+		$nonce     = function_exists( 'wp_create_nonce' ) ? wp_create_nonce( 'sm_download_zip_nonce' ) : '';
 		$items     = array();
 		$total_b   = 0;
 
 		// 1. Exported ZIP bundles (tmp/export_*/*.zip)
 		if ( is_dir( $tmp_root ) ) {
-			foreach ( (array) glob( $tmp_root . '/export_*', GLOB_ONLYDIR ) as $job_dir ) {
+			$exp_dirs = glob( $tmp_root . '/export_*', GLOB_ONLYDIR );
+			foreach ( is_array( $exp_dirs ) ? $exp_dirs : array() as $job_dir ) {
 				$job_id = basename( $job_dir );
-				$zips   = (array) glob( $job_dir . '/*.zip' );
+				$zips   = glob( $job_dir . '/*.zip' );
+				$zips   = is_array( $zips ) ? $zips : array();
 				if ( ! empty( $zips ) ) {
 					foreach ( $zips as $zp ) {
 						if ( ! is_file( $zp ) ) {
@@ -145,7 +149,8 @@ class SM_Admin {
 			}
 
 			// 2. Extracted temporary Import workspaces (e.g. preserved Dry-Run jobs)
-			foreach ( (array) glob( $tmp_root . '/import_*', GLOB_ONLYDIR ) as $imp_dir ) {
+			$imp_dirs = glob( $tmp_root . '/import_*', GLOB_ONLYDIR );
+			foreach ( is_array( $imp_dirs ) ? $imp_dirs : array() as $imp_dir ) {
 				$job_id   = basename( $imp_dir );
 				$sz       = SM_Security::directory_size_bytes( $imp_dir );
 				$total_b += $sz;
@@ -165,7 +170,8 @@ class SM_Admin {
 
 		// 3. Server Inbox ZIPs (uploads/site-mover-inbox/*.zip)
 		if ( is_dir( $inbox_dir ) ) {
-			foreach ( (array) glob( $inbox_dir . '/*.zip' ) as $zp ) {
+			$inb_zips = glob( $inbox_dir . '/*.zip' );
+			foreach ( is_array( $inb_zips ) ? $inb_zips : array() as $zp ) {
 				if ( ! is_file( $zp ) ) {
 					continue;
 				}
@@ -257,7 +263,8 @@ class SM_Admin {
 				<button type="button" class="sm-tab-btn" data-tab="tab-live-sync" role="tab" aria-selected="false">
 					<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
 					<?php echo esc_html__( 'همگام‌سازی زنده دو سایت', 'site-mover' ); ?>
-					<span class="sm-badge <?php echo 'disabled' !== $sync_cfg['mode'] ? 'sm-badge-core' : ''; ?>" id="sm-sync-mode-badge"><?php echo 'source' === $sync_cfg['mode'] ? esc_html__( 'مبدا', 'site-mover' ) : ( 'destination' === $sync_cfg['mode'] ? esc_html__( 'مقصد', 'site-mover' ) : esc_html__( 'غیرفعال', 'site-mover' ) ); ?></span>
+					<?php $sync_is_paused = ( 'source' === $sync_cfg['mode'] && ! empty( $sync_cfg['paused'] ) ); ?>
+					<span class="sm-badge <?php echo ( 'disabled' !== $sync_cfg['mode'] && ! $sync_is_paused ) ? 'sm-badge-core' : ''; ?>" id="sm-sync-mode-badge"><?php echo $sync_is_paused ? esc_html__( 'مبدا (متوقف موقت)', 'site-mover' ) : ( 'source' === $sync_cfg['mode'] ? esc_html__( 'مبدا', 'site-mover' ) : ( 'destination' === $sync_cfg['mode'] ? esc_html__( 'مقصد', 'site-mover' ) : esc_html__( 'غیرفعال', 'site-mover' ) ) ); ?></span>
 				</button>
 				<button type="button" class="sm-tab-btn" data-tab="tab-history" role="tab" aria-selected="false">
 					<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
@@ -376,7 +383,7 @@ class SM_Admin {
 					</nav>
 
 					<form id="sm-export-form" autocomplete="off" novalidate>
-						<?php if ( function_exists( 'wp_nonce_field' ) ) { wp_nonce_field( 'sm_admin_nonce', 'sm_nonce_field' ); } ?>
+						<?php if ( function_exists( 'wp_nonce_field' ) ) { wp_nonce_field( 'sm_admin_nonce', 'sm_export_nonce_field' ); } ?>
 
 						<!-- WIZARD STEP 1: CAPABILITIES & QUICK PRESETS -->
 						<div class="sm-wiz-panel is-active" data-step-panel="1">
@@ -645,7 +652,7 @@ class SM_Admin {
 				<div class="sm-card">
 					<h2><?php echo esc_html__( 'درون‌ریزی هوشمند ۲مرحله‌ای در سایت جدید (بازرسی و انتخاب چک‌لیستی)', 'site-mover' ); ?></h2>
 					<form id="sm-import-form" enctype="multipart/form-data" autocomplete="off">
-						<?php if ( function_exists( 'wp_nonce_field' ) ) { wp_nonce_field( 'sm_admin_nonce', 'sm_nonce_field' ); } ?>
+						<?php if ( function_exists( 'wp_nonce_field' ) ) { wp_nonce_field( 'sm_admin_nonce', 'sm_import_nonce_field' ); } ?>
 						<div class="sm-options-box">
 							<label class="sm-label" for="sm-zip-file"><?php echo esc_html__( 'گام اول — انتخاب فایل ZIP خروجی (آپلود یا Inbox سروری):', 'site-mover' ); ?></label>
 							<input type="file" id="sm-zip-file" name="sm_zip" accept=".zip" />
@@ -698,7 +705,7 @@ class SM_Admin {
 										?>
 										<label class="sm-checkbox <?php echo $is_forbidden ? 'is-locked' : ''; ?>">
 											<input type="checkbox" name="import_roles[]" value="<?php echo esc_attr( $slug ); ?>" <?php echo $checked; ?> <?php echo $is_forbidden ? 'disabled' : ''; ?> />
-											<?php echo esc_html( $label ); ?> (<code><?php echo esc_html( $slug ); ?></code>)
+											<span><?php echo esc_html( $label ); ?> (<code><?php echo esc_html( $slug ); ?></code>)</span>
 										</label>
 									<?php endforeach; ?>
 								</div>
@@ -726,18 +733,18 @@ class SM_Admin {
 							</div>
 
 							<button type="submit" class="sm-btn sm-btn-success" id="sm-btn-import"><?php echo esc_html__( 'گام دوم — اجرای درون‌ریزی قابلیت‌های انتخاب‌شده', 'site-mover' ); ?></button>
-							<div id="sm-import-redirects-box" class="sm-subpanel" style="display:none;margin-top:14px;">
-								<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-									<strong id="sm-import-redirects-label">نقشه ریدایرکت ۳۰۱ آماده دانلود است</strong>
-									<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-										<select id="sm-redirect-format" style="width:auto;padding:6px 10px;font-size:12.5px;">
-											<option value="redirection_json">Redirection Plugin (JSON)</option>
-											<option value="csv">Rank Math / Yoast (CSV)</option>
-											<option value="htaccess">Apache (.htaccess)</option>
-											<option value="nginx">Nginx (rewrite config)</option>
-										</select>
-										<button type="button" class="sm-btn sm-btn-secondary sm-btn-sm" id="sm-btn-download-redirects"><?php echo esc_html__( 'دانلود نقشه ریدایرکت ۳۰۱', 'site-mover' ); ?></button>
-									</div>
+						</div>
+						<div id="sm-import-redirects-box" class="sm-subpanel" style="display:none;margin-top:14px;">
+							<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+								<strong id="sm-import-redirects-label">نقشه ریدایرکت ۳۰۱ آماده دانلود است</strong>
+								<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+									<select id="sm-redirect-format" style="width:auto;padding:6px 10px;font-size:12.5px;">
+										<option value="redirection_json">Redirection Plugin (JSON)</option>
+										<option value="csv">Rank Math / Yoast (CSV)</option>
+										<option value="htaccess">Apache (.htaccess)</option>
+										<option value="nginx">Nginx (rewrite config)</option>
+									</select>
+									<button type="button" class="sm-btn sm-btn-secondary sm-btn-sm" id="sm-btn-download-redirects"><?php echo esc_html__( 'دانلود نقشه ریدایرکت ۳۰۱', 'site-mover' ); ?></button>
 								</div>
 							</div>
 						</div>
@@ -783,8 +790,8 @@ class SM_Admin {
 
 							<label class="sm-label" for="sm-sync-secret"><?php echo esc_html__( 'کلید مشترک امنیتی (Shared Secret Key — در هر دو سایت دقیقاً یکسان وارد کنید):', 'site-mover' ); ?></label>
 							<div style="display:flex;gap:8px;flex-wrap:wrap;">
-								<input type="text" id="sm-sync-secret" name="shared_secret" value="<?php echo esc_attr( $sync_cfg['shared_secret'] ); ?>" dir="ltr" style="flex:1;min-width:240px;padding:10px 14px;border:1px solid #cbd5e1;border-radius:8px;font-family:monospace;font-size:12.5px;" placeholder="حداقل ۲۴ کاراکتر — روی دکمه تولید کلید کلیک کنید" />
-								<button type="button" class="sm-btn sm-btn-secondary sm-btn-sm" id="sm-btn-toggle-secret"><?php echo esc_html__( 'مخفی کردن', 'site-mover' ); ?></button>
+								<input type="password" id="sm-sync-secret" name="shared_secret" value="<?php echo esc_attr( $sync_cfg['shared_secret'] ); ?>" dir="ltr" autocomplete="new-password" style="flex:1;min-width:240px;padding:10px 14px;border:1px solid #cbd5e1;border-radius:8px;font-family:monospace;font-size:12.5px;" placeholder="حداقل ۲۴ کاراکتر — روی دکمه تولید کلید کلیک کنید" />
+								<button type="button" class="sm-btn sm-btn-secondary sm-btn-sm" id="sm-btn-toggle-secret"><?php echo esc_html__( 'نمایش کلید', 'site-mover' ); ?></button>
 								<button type="button" class="sm-btn sm-btn-secondary sm-btn-sm" id="sm-btn-gen-secret"><?php echo esc_html__( 'تولید کلید امن (256-bit)', 'site-mover' ); ?></button>
 								<button type="button" class="sm-btn sm-btn-secondary sm-btn-sm" id="sm-btn-copy-secret"><?php echo esc_html__( 'کپی کلید', 'site-mover' ); ?></button>
 							</div>
@@ -901,7 +908,7 @@ class SM_Admin {
 									<?php foreach ( $discovered_cpts as $cpt ) : ?>
 										<label class="sm-checkbox">
 											<input type="checkbox" name="sync_cpts[]" value="<?php echo esc_attr( $cpt['slug'] ); ?>" <?php checked( in_array( $cpt['slug'], (array) $sync_cfg['sync_cpts'], true ) ); ?> />
-											<?php echo esc_html( $cpt['label'] ); ?> (<code><?php echo esc_html( $cpt['slug'] ); ?></code>)
+											<span><?php echo esc_html( $cpt['label'] ); ?> (<code><?php echo esc_html( $cpt['slug'] ); ?></code>)</span>
 										</label>
 									<?php endforeach; ?>
 								</div>
@@ -1174,7 +1181,7 @@ class SM_Admin {
 		$features           = isset( $_POST['export_features'] ) ? array_map( 'sanitize_key', (array) wp_unslash( $_POST['export_features'] ) ) : array();
 		$enable_custom_meta = ! empty( $_POST['enable_custom_meta'] );
 
-		if ( 'init' !== $phase && '' !== $job_id && strpos( $job_id, 'export_' ) !== 0 ) {
+		if ( 'init' !== $phase && ( '' === $job_id || strpos( $job_id, 'export_' ) !== 0 ) ) {
 			wp_send_json_error( array( 'message' => esc_html__( 'شناسه عملیات استخراج نامعتبر است.', 'site-mover' ) ), 400 );
 		}
 		if ( 'init' === $phase && empty( $features ) ) {
@@ -1227,7 +1234,7 @@ class SM_Admin {
 			$result['download_url'] = add_query_arg(
 				array(
 					'action' => 'sm_download_zip',
-					'nonce'  => wp_create_nonce( 'sm_admin_nonce' ),
+					'nonce'  => wp_create_nonce( 'sm_download_zip_nonce' ),
 					'job'    => $result['job_id'],
 					'file'   => $result['zip_filename'],
 				),
@@ -1283,7 +1290,7 @@ class SM_Admin {
 	}
 
 	public function ajax_download_zip() {
-		if ( ! SM_Security::verify_admin_request( 'sm_admin_nonce', 'nonce' ) ) {
+		if ( ! SM_Security::verify_admin_request( 'sm_download_zip_nonce', 'nonce' ) ) {
 			wp_die( esc_html__( 'دسترسی غیرمجاز برای دانلود فایل.', 'site-mover' ), 403 );
 		}
 		$scope = isset( $_GET['scope'] ) ? sanitize_key( wp_unslash( $_GET['scope'] ) ) : 'export';
@@ -1316,14 +1323,17 @@ class SM_Admin {
 			@set_time_limit( 0 );
 		}
 		while ( ob_get_level() > 0 ) {
-			ob_end_clean();
+			if ( ! @ob_end_clean() ) {
+				break;
+			}
 		}
-		$safe_header_file = str_replace( array( '"', "\r", "\n", '\\' ), '', $file );
+		$safe_header_file = str_replace( array( '"', "\r", "\n", '\\', ';' ), '', $file );
 		header( 'Content-Type: application/zip' );
-		header( 'Content-Disposition: attachment; filename="' . $safe_header_file . '"' );
+		header( 'Content-Disposition: attachment; filename="' . $safe_header_file . '"; filename*=UTF-8\'\'' . rawurlencode( $file ) );
 		header( 'Content-Length: ' . filesize( $real_file ) );
 		header( 'Cache-Control: private, no-store, no-cache, must-revalidate' );
 		header( 'Pragma: no-cache' );
+		header( 'Referrer-Policy: no-referrer' );
 		header( 'X-Content-Type-Options: nosniff' );
 		$fh = fopen( $real_file, 'rb' );
 		if ( $fh ) {
@@ -1469,11 +1479,19 @@ class SM_Admin {
 			if ( '' === $req_remote || ! in_array( $rscheme, array( 'http', 'https' ), true ) ) {
 				wp_send_json_error( array( 'message' => esc_html__( 'لطفاً آدرس معتبر سایت مقصد (با http:// یا https://) را وارد کنید.', 'site-mover' ) ) );
 			}
-			$lhost = preg_replace( '/^www\./i', '', strtolower( (string) parse_url( (string) site_url(), PHP_URL_HOST ) ) );
-			$rhost = preg_replace( '/^www\./i', '', strtolower( (string) parse_url( $req_remote, PHP_URL_HOST ) ) );
-			if ( '' !== $lhost && $lhost === $rhost && rtrim( (string) parse_url( (string) site_url(), PHP_URL_PATH ), '/' ) === rtrim( (string) parse_url( $req_remote, PHP_URL_PATH ), '/' ) ) {
+			$local_url = (string) site_url();
+			$lscheme   = strtolower( (string) parse_url( $local_url, PHP_URL_SCHEME ) );
+			$lhost     = preg_replace( '/^www\./i', '', strtolower( (string) parse_url( $local_url, PHP_URL_HOST ) ) );
+			$rhost     = preg_replace( '/^www\./i', '', strtolower( (string) parse_url( $req_remote, PHP_URL_HOST ) ) );
+			$lport     = (int) ( parse_url( $local_url, PHP_URL_PORT ) ?: ( 'https' === $lscheme ? 443 : 80 ) );
+			$rport     = (int) ( parse_url( $req_remote, PHP_URL_PORT ) ?: ( 'https' === $rscheme ? 443 : 80 ) );
+			if ( '' !== $lhost && $lhost === $rhost && $lport === $rport && rtrim( (string) parse_url( $local_url, PHP_URL_PATH ), '/' ) === rtrim( (string) parse_url( $req_remote, PHP_URL_PATH ), '/' ) ) {
 				wp_send_json_error( array( 'message' => esc_html__( 'آدرس سایت مقصد نمی‌تواند با آدرس سایت فعلی یکسان باشد.', 'site-mover' ) ) );
 			}
+		}
+		$allow_local = ! empty( $_POST['allow_local_sync'] );
+		if ( function_exists( 'is_multisite' ) && is_multisite() && function_exists( 'is_super_admin' ) && ! is_super_admin() ) {
+			$allow_local = false;
 		}
 		$saved = SM_Sync_Engine::save_settings( array(
 			'mode'               => $req_mode,
@@ -1481,7 +1499,7 @@ class SM_Admin {
 			'allowed_source_url' => '' !== $raw_allow ? rtrim( esc_url_raw( $raw_allow ), '/' ) : '',
 			'shared_secret'      => isset( $_POST['shared_secret'] ) ? wp_unslash( $_POST['shared_secret'] ) : '',
 			'ssl_verify'         => ! empty( $_POST['ssl_verify'] ),
-			'allow_local_sync'   => ! empty( $_POST['allow_local_sync'] ),
+			'allow_local_sync'   => $allow_local,
 			'paused'             => ! empty( $_POST['sync_paused'] ),
 			'published_only'     => ! empty( $_POST['published_only'] ),
 			'timeout'            => isset( $_POST['sync_timeout'] ) ? (int) $_POST['sync_timeout'] : 15,
@@ -1491,9 +1509,12 @@ class SM_Admin {
 			'sync_cpts'          => isset( $_POST['sync_cpts'] ) ? (array) wp_unslash( $_POST['sync_cpts'] ) : array(),
 			'fields'             => isset( $_POST['sync_fields'] ) ? (array) wp_unslash( $_POST['sync_fields'] ) : array(),
 		) );
+		$saved_public = $saved;
+		$saved_public['has_secret'] = isset( $saved['shared_secret'] ) && strlen( (string) $saved['shared_secret'] ) >= 24;
+		unset( $saved_public['shared_secret'] );
 		wp_send_json_success( array(
 			'message'  => esc_html__( 'تنظیمات همگام‌سازی زنده با موفقیت ذخیره شد.', 'site-mover' ),
-			'settings' => $saved,
+			'settings' => $saved_public,
 		) );
 	}
 
@@ -1509,18 +1530,21 @@ class SM_Admin {
 			wp_send_json_error( array( 'message' => esc_html__( 'دسترسی غیرمجاز.', 'site-mover' ) ), 403 );
 		}
 		$settings = SM_Sync_Engine::get_settings();
-		if ( isset( $_POST['remote_url'] ) && '' !== trim( (string) $_POST['remote_url'] ) ) {
+		if ( array_key_exists( 'remote_url', $_POST ) ) {
 			$tu = trim( (string) wp_unslash( $_POST['remote_url'] ) );
-			if ( ! preg_match( '#^https?://#i', $tu ) ) {
+			if ( '' !== $tu && ! preg_match( '#^https?://#i', $tu ) ) {
 				$tu = 'https://' . ltrim( $tu, '/' );
 			}
-			$settings['remote_url'] = rtrim( esc_url_raw( $tu ), '/' );
+			$settings['remote_url'] = '' !== $tu ? rtrim( esc_url_raw( $tu ), '/' ) : '';
 		}
-		if ( isset( $_POST['shared_secret'] ) && '' !== trim( (string) $_POST['shared_secret'] ) ) {
+		if ( array_key_exists( 'shared_secret', $_POST ) ) {
 			$settings['shared_secret'] = preg_replace( '/[^a-zA-Z0-9_\-]/', '', (string) wp_unslash( $_POST['shared_secret'] ) );
 		}
 		$settings['ssl_verify']       = ! empty( $_POST['ssl_verify'] );
 		$settings['allow_local_sync'] = ! empty( $_POST['allow_local_sync'] );
+		if ( function_exists( 'is_multisite' ) && is_multisite() && function_exists( 'is_super_admin' ) && ! is_super_admin() ) {
+			$settings['allow_local_sync'] = false;
+		}
 		if ( isset( $_POST['sync_timeout'] ) ) {
 			$settings['timeout'] = max( 5, min( 60, (int) $_POST['sync_timeout'] ) );
 		}
@@ -1553,15 +1577,16 @@ class SM_Admin {
 		if ( isset( $_POST['sync_mode'] ) && 'source' === sanitize_key( wp_unslash( $_POST['sync_mode'] ) ) ) {
 			$settings['mode'] = 'source';
 		}
-		if ( isset( $_POST['remote_url'] ) && '' !== trim( (string) $_POST['remote_url'] ) ) {
-			$ru = trim( (string) wp_unslash( $_POST['remote_url'] ) );
-			if ( ! preg_match( '#^https?://#i', $ru ) ) {
+		if ( array_key_exists( 'remote_url', $_POST ) || isset( $_POST['from_sync_form'] ) ) {
+			$ru = isset( $_POST['remote_url'] ) ? trim( (string) wp_unslash( $_POST['remote_url'] ) ) : '';
+			if ( '' !== $ru && ! preg_match( '#^https?://#i', $ru ) ) {
 				$ru = 'https://' . ltrim( $ru, '/' );
 			}
-			$settings['remote_url'] = rtrim( esc_url_raw( $ru ), '/' );
+			$settings['remote_url'] = '' !== $ru ? rtrim( esc_url_raw( $ru ), '/' ) : '';
 		}
-		if ( isset( $_POST['shared_secret'] ) && '' !== trim( (string) $_POST['shared_secret'] ) ) {
-			$settings['shared_secret'] = preg_replace( '/[^a-zA-Z0-9_\-]/', '', (string) wp_unslash( $_POST['shared_secret'] ) );
+		if ( array_key_exists( 'shared_secret', $_POST ) || isset( $_POST['from_sync_form'] ) ) {
+			$raw_sec = isset( $_POST['shared_secret'] ) ? (string) wp_unslash( $_POST['shared_secret'] ) : '';
+			$settings['shared_secret'] = preg_replace( '/[^a-zA-Z0-9_\-]/', '', $raw_sec );
 		}
 		if ( isset( $_POST['sync_timeout'] ) ) {
 			$settings['timeout'] = max( 5, min( 60, (int) $_POST['sync_timeout'] ) );
@@ -1585,6 +1610,9 @@ class SM_Admin {
 			if ( isset( $_POST['sync_roles'] ) && is_array( $_POST['sync_roles'] ) ) {
 				$settings['sync_roles'] = SM_Security::sanitize_allowed_roles( wp_unslash( $_POST['sync_roles'] ), false );
 			}
+		}
+		if ( function_exists( 'is_multisite' ) && is_multisite() && function_exists( 'is_super_admin' ) && ! is_super_admin() ) {
+			$settings['allow_local_sync'] = false;
 		}
 		return $settings;
 	}
@@ -1669,13 +1697,20 @@ class SM_Admin {
 		$extra_key = isset( $_POST['taxonomy'] ) && '' !== $_POST['taxonomy']
 			? sanitize_key( wp_unslash( $_POST['taxonomy'] ) )
 			: ( isset( $_POST['post_type'] ) ? sanitize_key( wp_unslash( $_POST['post_type'] ) ) : '' );
-		$settings  = isset( $_POST['from_sync_form'] ) ? $this->resolve_sync_settings_from_request() : null;
-		$engine    = new SM_Sync_Engine();
-		$res       = $engine->trash_remote_orphan( $entity, $dest_id, $extra_key, $settings );
-		if ( empty( $res['success'] ) ) {
-			wp_send_json_error( $res );
+		try {
+			$settings = isset( $_POST['from_sync_form'] ) ? $this->resolve_sync_settings_from_request() : null;
+			$engine   = new SM_Sync_Engine();
+			$res      = $engine->trash_remote_orphan( $entity, $dest_id, $extra_key, $settings );
+			if ( empty( $res['success'] ) ) {
+				wp_send_json_error( $res );
+			}
+			wp_send_json_success( $res );
+		} catch ( Throwable $e ) {
+			wp_send_json_error( array(
+				'success' => false,
+				'message' => 'خطای داخلی در انتقال رکورد اضافی به زباله‌دان: ' . $e->getMessage(),
+			) );
 		}
-		wp_send_json_success( $res );
 	}
 
 	public function ajax_copy_export_to_inbox() {
@@ -1717,12 +1752,32 @@ class SM_Admin {
 		if ( ! SM_Security::verify_admin_request( 'sm_admin_nonce', 'nonce', true ) ) {
 			wp_send_json_error( array( 'message' => esc_html__( 'دسترسی غیرمجاز.', 'site-mover' ) ), 403 );
 		}
-		$name = isset( $_POST['profile_name'] ) ? sanitize_text_field( wp_unslash( $_POST['profile_name'] ) ) : '';
+		$name               = isset( $_POST['profile_name'] ) ? sanitize_text_field( wp_unslash( $_POST['profile_name'] ) ) : '';
+		$enable_custom_meta = ! empty( $_POST['enable_custom_meta'] );
+		$read_meta_post     = function ( $field ) use ( $enable_custom_meta ) {
+			if ( ! $enable_custom_meta || ! isset( $_POST[ $field ] ) ) {
+				return array();
+			}
+			$raw = wp_unslash( $_POST[ $field ] );
+			return is_array( $raw ) ? array_map( 'sanitize_text_field', $raw ) : array( sanitize_text_field( (string) $raw ) );
+		};
+		$custom_cpt_meta = array();
+		if ( $enable_custom_meta && isset( $_POST['custom_cpt_meta'] ) && is_array( $_POST['custom_cpt_meta'] ) ) {
+			foreach ( wp_unslash( $_POST['custom_cpt_meta'] ) as $c_slug => $c_keys ) {
+				$custom_cpt_meta[ sanitize_key( (string) $c_slug ) ] = array_map( 'sanitize_text_field', (array) $c_keys );
+			}
+		}
 		$cfg  = array(
 			'features'              => isset( $_POST['export_features'] ) ? (array) wp_unslash( $_POST['export_features'] ) : array(),
 			'allowed_roles'         => isset( $_POST['export_roles'] ) ? (array) wp_unslash( $_POST['export_roles'] ) : array( 'customer' ),
 			'selected_cpts'         => isset( $_POST['export_cpts'] ) ? (array) wp_unslash( $_POST['export_cpts'] ) : array(),
-			'enable_custom_meta'    => ! empty( $_POST['enable_custom_meta'] ),
+			'enable_custom_meta'    => $enable_custom_meta,
+			'custom_user_meta'      => $read_meta_post( 'custom_user_meta' ),
+			'custom_product_meta'   => $read_meta_post( 'custom_product_meta' ),
+			'custom_post_meta'      => $read_meta_post( 'custom_post_meta' ),
+			'custom_cpt_meta'       => $custom_cpt_meta,
+			'custom_order_meta'     => $read_meta_post( 'custom_order_meta' ),
+			'custom_term_meta'      => $read_meta_post( 'custom_term_meta' ),
 			'export_label'          => isset( $_POST['export_label'] ) ? sanitize_title( wp_unslash( $_POST['export_label'] ) ) : '',
 			'export_published_only' => ! empty( $_POST['export_published_only'] ),
 			'export_empty_terms'    => ! empty( $_POST['export_empty_terms'] ),
@@ -1750,16 +1805,32 @@ class SM_Admin {
 		if ( ! SM_Security::verify_admin_request( 'sm_admin_nonce', 'nonce', true ) ) {
 			wp_send_json_error( array( 'message' => esc_html__( 'دسترسی غیرمجاز.', 'site-mover' ) ), 403 );
 		}
+		$allow_local = ! empty( $_POST['allow_local_sync'] );
+		if ( function_exists( 'is_multisite' ) && is_multisite() && function_exists( 'is_super_admin' ) && ! is_super_admin() ) {
+			$allow_local = false;
+		}
 		$label = isset( $_POST['target_label'] ) ? sanitize_text_field( wp_unslash( $_POST['target_label'] ) ) : '';
 		$res   = SM_Profiles::save_sync_target( $label, array(
 			'remote_url'       => isset( $_POST['remote_url'] ) ? wp_unslash( $_POST['remote_url'] ) : '',
 			'shared_secret'    => isset( $_POST['shared_secret'] ) ? wp_unslash( $_POST['shared_secret'] ) : '',
 			'ssl_verify'       => ! empty( $_POST['ssl_verify'] ),
-			'allow_local_sync' => ! empty( $_POST['allow_local_sync'] ),
+			'allow_local_sync' => $allow_local,
 			'published_only'   => ! empty( $_POST['published_only'] ),
 		) );
 		if ( empty( $res['success'] ) ) {
 			wp_send_json_error( $res );
+		}
+		if ( isset( $res['target'] ) && is_array( $res['target'] ) ) {
+			$res['target']['has_secret'] = ! empty( $res['target']['shared_secret'] );
+			unset( $res['target']['shared_secret'] );
+		}
+		if ( isset( $res['targets'] ) && is_array( $res['targets'] ) ) {
+			foreach ( $res['targets'] as $ti => $tv ) {
+				if ( is_array( $tv ) ) {
+					$res['targets'][ $ti ]['has_secret'] = ! empty( $tv['shared_secret'] );
+					unset( $res['targets'][ $ti ]['shared_secret'] );
+				}
+			}
 		}
 		wp_send_json_success( $res );
 	}
@@ -1768,8 +1839,17 @@ class SM_Admin {
 		if ( ! SM_Security::verify_admin_request( 'sm_admin_nonce', 'nonce', true ) ) {
 			wp_send_json_error( array( 'message' => esc_html__( 'دسترسی غیرمجاز.', 'site-mover' ) ), 403 );
 		}
-		$id = isset( $_POST['target_id'] ) ? sanitize_key( wp_unslash( $_POST['target_id'] ) ) : '';
-		wp_send_json_success( SM_Profiles::delete_sync_target( $id ) );
+		$id  = isset( $_POST['target_id'] ) ? sanitize_key( wp_unslash( $_POST['target_id'] ) ) : '';
+		$res = SM_Profiles::delete_sync_target( $id );
+		if ( isset( $res['targets'] ) && is_array( $res['targets'] ) ) {
+			foreach ( $res['targets'] as $ti => $tv ) {
+				if ( is_array( $tv ) ) {
+					$res['targets'][ $ti ]['has_secret'] = ! empty( $tv['shared_secret'] );
+					unset( $res['targets'][ $ti ]['shared_secret'] );
+				}
+			}
+		}
+		wp_send_json_success( $res );
 	}
 
 	public function ajax_activate_sync_target() {
@@ -1792,8 +1872,17 @@ class SM_Admin {
 		foreach ( SM_Rollback::list_journals() as $j ) {
 			$journals_map[ $j['journal_id'] ] = $j;
 		}
+		$history = SM_Rollback::get_history( 50 );
+		foreach ( $history as $hi => $hrow ) {
+			if ( is_array( $hrow ) && isset( $hrow['redirects'] ) ) {
+				if ( ! isset( $history[ $hi ]['redirect_count'] ) ) {
+					$history[ $hi ]['redirect_count'] = is_array( $hrow['redirects'] ) ? count( $hrow['redirects'] ) : 0;
+				}
+				unset( $history[ $hi ]['redirects'] );
+			}
+		}
 		wp_send_json_success( array(
-			'history'  => SM_Rollback::get_history( 50 ),
+			'history'  => $history,
 			'journals' => $journals_map,
 			'schedule' => SM_Scheduler::get_schedule_settings(),
 		) );
@@ -1906,12 +1995,16 @@ class SM_Admin {
 		if ( ! SM_Security::verify_admin_request( 'sm_admin_nonce', 'nonce', true ) ) {
 			wp_send_json_error( array( 'message' => esc_html__( 'دسترسی غیرمجاز.', 'site-mover' ) ), 403 );
 		}
+		$allow_local_wh = ! empty( $_POST['allow_local_webhook'] );
+		if ( function_exists( 'is_multisite' ) && is_multisite() && function_exists( 'is_super_admin' ) && ! is_super_admin() ) {
+			$allow_local_wh = false;
+		}
 		$saved = SM_Scheduler::save_notification_settings( array(
 			'email_enabled'       => ! empty( $_POST['email_enabled'] ),
 			'email_to'            => isset( $_POST['email_to'] ) ? wp_unslash( $_POST['email_to'] ) : '',
 			'webhook_enabled'     => ! empty( $_POST['webhook_enabled'] ),
 			'webhook_url'         => isset( $_POST['webhook_url'] ) ? wp_unslash( $_POST['webhook_url'] ) : '',
-			'allow_local_webhook' => ! empty( $_POST['allow_local_webhook'] ),
+			'allow_local_webhook' => $allow_local_wh,
 			'on_export'           => ! empty( $_POST['on_export'] ),
 			'on_import'           => ! empty( $_POST['on_import'] ),
 			'on_sync_error'       => ! empty( $_POST['on_sync_error'] ),
@@ -1926,25 +2019,30 @@ class SM_Admin {
 		if ( ! SM_Security::verify_admin_request( 'sm_admin_nonce', 'nonce', true ) ) {
 			wp_send_json_error( array( 'message' => esc_html__( 'دسترسی غیرمجاز.', 'site-mover' ) ), 403 );
 		}
-		// Save inline fields first if sent from form
+		$override_cfg = null;
 		if ( isset( $_POST['email_to'] ) || isset( $_POST['webhook_url'] ) ) {
-			SM_Scheduler::save_notification_settings( array(
+			$allow_local_wh = ! empty( $_POST['allow_local_webhook'] );
+			if ( function_exists( 'is_multisite' ) && is_multisite() && function_exists( 'is_super_admin' ) && ! is_super_admin() ) {
+				$allow_local_wh = false;
+			}
+			$override_cfg = array(
 				'email_enabled'       => ! empty( $_POST['email_enabled'] ),
-				'email_to'            => isset( $_POST['email_to'] ) ? wp_unslash( $_POST['email_to'] ) : '',
+				'email_to'            => isset( $_POST['email_to'] ) ? sanitize_email( (string) wp_unslash( $_POST['email_to'] ) ) : '',
 				'webhook_enabled'     => ! empty( $_POST['webhook_enabled'] ),
-				'webhook_url'         => isset( $_POST['webhook_url'] ) ? wp_unslash( $_POST['webhook_url'] ) : '',
-				'allow_local_webhook' => ! empty( $_POST['allow_local_webhook'] ),
+				'webhook_url'         => isset( $_POST['webhook_url'] ) ? esc_url_raw( trim( (string) wp_unslash( $_POST['webhook_url'] ) ) ) : '',
+				'allow_local_webhook' => $allow_local_wh,
 				'on_export'           => ! empty( $_POST['on_export'] ),
 				'on_import'           => ! empty( $_POST['on_import'] ),
 				'on_sync_error'       => ! empty( $_POST['on_sync_error'] ),
-			) );
+			);
 		}
 		$res = SM_Scheduler::send_notification(
 			'test',
 			'اعلان آزمایشی Site Mover v' . SM_VERSION,
 			'اتصال ایمیل و/یا وب‌هوک با موفقیت برقرار و آزمایش شد.',
 			array( 'test' => true ),
-			true
+			true,
+			$override_cfg
 		);
 		if ( empty( $res['email'] ) && empty( $res['webhook'] ) ) {
 			$err = ! empty( $res['errors'] ) ? implode( ' | ', $res['errors'] ) : 'هیچ کانال اعلانی (ایمیل یا وب‌هوک) فعال یا معتبر نیست.';

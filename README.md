@@ -1,6 +1,6 @@
 # Site Mover
 
-Enterprise-grade clean migration, rebuild, and real-time one-way HMAC-SHA256 sync plugin for **WordPress** and **WooCommerce** (`v7.0.0`).
+Enterprise-grade clean migration, rebuild, and real-time one-way HMAC-SHA256 sync plugin for **WordPress** and **WooCommerce** (`v7.0.1`).
 
 - **Repository:** https://github.com/diswebir/site-mover
 - **Main plugin file:** `site-mover.php`

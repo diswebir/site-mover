@@ -25,7 +25,7 @@ class SM_Redirects {
 	public function record( $old_path, $new_path, $entity_type = 'post', $code = 301 ) {
 		$src = $this->normalize_rel_path( $old_path );
 		$dst = $this->normalize_rel_path( $new_path );
-		if ( '' === $src || '' === $dst || $src === $dst ) {
+		if ( '' === $src || '/' === $src || '' === $dst || $src === $dst ) {
 			return false;
 		}
 		$this->rules[ $src ] = array(
@@ -45,7 +45,10 @@ class SM_Redirects {
 		if ( preg_match( '#^https?://#i', $raw ) ) {
 			$raw = (string) parse_url( $raw, PHP_URL_PATH );
 		}
-		$raw = '/' . ltrim( rawurldecode( $raw ), '/' );
+		$raw = rawurldecode( $raw );
+		$raw = preg_replace( '/[\x00-\x1F\x7F]/', '', $raw );
+		$raw = str_replace( '\\', '/', $raw );
+		$raw = '/' . ltrim( $raw, '/' );
 		return preg_replace( '#/+#', '/', $raw );
 	}
 
@@ -83,7 +86,7 @@ class SM_Redirects {
 	 */
 	public function export_redirection_json() {
 		$out = array(
-			'plugin'    => array( 'version' => defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.0', 'generator' => 'Site Mover' ),
+			'plugin'    => array( 'version' => defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1', 'generator' => 'Site Mover' ),
 			'redirects' => array(),
 		);
 		foreach ( $this->get_rules() as $r ) {
@@ -105,12 +108,29 @@ class SM_Redirects {
 	 */
 	public function export_csv() {
 		$lines = array( 'source,destination,type,category,status' );
+		$safe_cell = function ( $v ) {
+			$v = str_replace( array( "\r", "\n" ), '', (string) $v );
+			if ( '' !== $v && preg_match( '/^[=+\-@\t]/', $v ) ) {
+				$v = "'" . $v;
+			}
+			return str_replace( '"', '""', $v );
+		};
 		foreach ( $this->get_rules() as $r ) {
-			$src = str_replace( '"', '""', ltrim( $r['source'], '/' ) );
-			$dst = str_replace( '"', '""', $r['target'] );
+			$src = $safe_cell( ltrim( $r['source'], '/' ) );
+			$dst = $safe_cell( $r['target'] );
 			$lines[] = sprintf( '"%s","%s",%d,"%s",active', $src, $dst, (int) $r['code'], $r['type'] );
 		}
 		return implode( "\n", $lines ) . "\n";
+	}
+
+	/**
+	 * Percent-encode only non-ASCII bytes and whitespace in redirect targets per RFC 9110.
+	 */
+	private static function encode_location_path( $val ) {
+		$encoded = preg_replace_callback( '/[^\x21-\x7E]/', function ( $m ) {
+			return rawurlencode( $m[0] );
+		}, (string) $val );
+		return is_string( $encoded ) ? $encoded : (string) $val;
 	}
 
 	/**
@@ -122,8 +142,8 @@ class SM_Redirects {
 			'<IfModule mod_alias.c>',
 		);
 		foreach ( $this->get_rules() as $r ) {
-			$src = str_replace( array( "\r", "\n", '"' ), '', $r['source'] );
-			$dst = str_replace( array( "\r", "\n", '"' ), '', $r['target'] );
+			$src = (string) preg_replace( '/[\x00-\x1F\x7F"\\\\]/', '', (string) $r['source'] );
+			$dst = self::encode_location_path( (string) preg_replace( '/[\x00-\x1F\x7F"\\\\]/', '', (string) $r['target'] ) );
 			$lines[] = sprintf( 'Redirect %d "%s" "%s"', (int) $r['code'], $src, $dst );
 		}
 		$lines[] = '</IfModule>';
@@ -135,9 +155,18 @@ class SM_Redirects {
 	 */
 	public function export_nginx() {
 		$lines = array( '# Site Mover Nginx 301 Redirect Rules' );
+		$encode_ng = function ( $s, $encode_utf8 = false ) {
+			$s = (string) preg_replace( '/[\x00-\x1F\x7F;{}\\\\]/', '', (string) $s );
+			$s = str_replace(
+				array( ' ', '#', '$', '"', "'" ),
+				array( '%20', '%23', '%24', '%22', '%27' ),
+				$s
+			);
+			return $encode_utf8 ? self::encode_location_path( $s ) : $s;
+		};
 		foreach ( $this->get_rules() as $r ) {
-			$src = str_replace( array( "\r", "\n", ';', '{', '}' ), '', $r['source'] );
-			$dst = str_replace( array( "\r", "\n", ';', '{', '}' ), '', $r['target'] );
+			$src = $encode_ng( $r['source'], false );
+			$dst = $encode_ng( $r['target'], true );
 			$lines[] = sprintf( 'location = %s { return %d %s; }', $src, (int) $r['code'], $dst );
 		}
 		return implode( "\n", $lines ) . "\n";

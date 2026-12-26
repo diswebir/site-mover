@@ -23,7 +23,7 @@ class SM_Meta_Filter {
 		'_default_attributes', '_virtual', '_downloadable',
 		'_download_limit', '_download_expiry', '_downloadable_files',
 		'_product_attributes', '_product_image_gallery', '_thumbnail_id',
-		'_wc_average_rating', '_wc_review_count', 'total_sales',
+		'_wc_average_rating', '_wc_rating_count', '_wc_review_count', 'total_sales',
 		'_children', '_product_url', '_button_text', '_variation_description', '_global_unique_id',
 	);
 
@@ -70,14 +70,15 @@ class SM_Meta_Filter {
 	);
 
 	const ALLOWED_SEO_META = array(
-		'_yoast_wpseo_title', '_yoast_wpseo_metadesc', '_yoast_wpseo_focuskw', '_yoast_wpseo_canonical',
+		'_yoast_wpseo_title', '_yoast_wpseo_desc', '_yoast_wpseo_metadesc', '_yoast_wpseo_focuskw', '_yoast_wpseo_canonical',
 		'_yoast_wpseo_opengraph-title', '_yoast_wpseo_opengraph-description', '_yoast_wpseo_opengraph-image',
 		'_yoast_wpseo_meta-robots-noindex', '_yoast_wpseo_meta-robots-nofollow',
 		'_yoast_wpseo_primary_product_cat', '_yoast_wpseo_primary_category',
 		'rank_math_title', 'rank_math_description', 'rank_math_focus_keyword', 'rank_math_canonical_url',
 		'rank_math_robots', 'rank_math_facebook_title', 'rank_math_facebook_description', 'rank_math_facebook_image',
 		'rank_math_primary_product_cat', 'rank_math_primary_category', 'rank_math_seo_score',
-		'_seopress_titles_title', '_seopress_titles_desc', '_aioseo_title', '_aioseo_description',
+		'_seopress_titles_title', '_seopress_titles_desc', '_seopress_analysis_target_kw', '_seopress_robots_canonical',
+		'_aioseo_title', '_aioseo_description', '_aioseo_canonical_url',
 	);
 
 	const BLOCKED_PREFIXES = array(
@@ -96,7 +97,7 @@ class SM_Meta_Filter {
 		}
 		$out = array();
 		foreach ( (array) $raw as $k ) {
-			$clean = trim( preg_replace( '/[^a-zA-Z0-9_\-]/', '', (string) $k ) );
+			$clean = trim( (string) preg_replace( '/[^a-zA-Z0-9_\-]/', '', (string) $k ) );
 			if ( '' !== $clean && ! self::is_blocked_key( $clean ) ) {
 				$out[] = $clean;
 			}
@@ -118,10 +119,23 @@ class SM_Meta_Filter {
 		return false;
 	}
 
-	private static function unwrap( $val ) {
-		// Only unwrap WordPress get_*_meta($id) 1-element scalar wrapper; NEVER strip outer list of nested arrays (e.g. _wc_shipment_tracking_items)
-		if ( is_array( $val ) && array_key_exists( 0, $val ) && count( $val ) === 1 && ! is_array( $val[0] ) ) {
-			return $val[0];
+	private static function unwrap( $val, $is_raw_wp_meta = true ) {
+		if ( ! $is_raw_wp_meta ) {
+			return $val;
+		}
+		// Unwrap raw get_*_meta($id) scalar rows (including duplicate multi-row entries -> $val[0]),
+		// while preserving nested array/object rows (e.g. _wc_shipment_tracking_items).
+		if ( is_array( $val ) && array_key_exists( 0, $val ) && ! is_array( $val[0] ) && ! is_object( $val[0] ) ) {
+			$all_scalar = true;
+			foreach ( $val as $k => $item ) {
+				if ( ! is_int( $k ) || is_array( $item ) || is_object( $item ) ) {
+					$all_scalar = false;
+					break;
+				}
+			}
+			if ( $all_scalar ) {
+				return $val[0];
+			}
 		}
 		return $val;
 	}
@@ -137,13 +151,13 @@ class SM_Meta_Filter {
 			$is_allowed        = in_array( $key, self::ALLOWED_PRODUCT_META, true ) || in_array( $key, $extra, true );
 			$is_seo            = $include_seo && in_array( $key, self::ALLOWED_SEO_META, true );
 			if ( $is_allowed || $is_variation_attr || $is_seo ) {
-				$clean[ $key ] = self::unwrap( $val );
+				$clean[ $key ] = self::unwrap( $val, true );
 			}
 		}
 		return $clean;
 	}
 
-	public static function filter_user_meta( $raw_meta, $extra_keys = array(), $include_wallet = true ) {
+	public static function filter_user_meta( $raw_meta, $extra_keys = array(), $include_wallet = true, $is_raw_wp_meta = true ) {
 		$extra = self::parse_custom_keys( $extra_keys );
 		$clean = array();
 		foreach ( (array) $raw_meta as $key => $val ) {
@@ -153,13 +167,13 @@ class SM_Meta_Filter {
 			$is_wallet  = $include_wallet && in_array( $key, self::ALLOWED_WALLET_USER_META, true );
 			$is_allowed = in_array( $key, self::ALLOWED_USER_META, true ) || in_array( $key, $extra, true );
 			if ( $is_allowed || $is_wallet ) {
-				$clean[ $key ] = self::unwrap( $val );
+				$clean[ $key ] = self::unwrap( $val, $is_raw_wp_meta );
 			}
 		}
 		return $clean;
 	}
 
-	public static function filter_order_meta( $raw_meta, $extra_keys = array() ) {
+	public static function filter_order_meta( $raw_meta, $extra_keys = array(), $is_raw_wp_meta = true ) {
 		$extra = self::parse_custom_keys( $extra_keys );
 		$clean = array();
 		foreach ( (array) $raw_meta as $key => $val ) {
@@ -177,7 +191,7 @@ class SM_Meta_Filter {
 				}
 			}
 			if ( $matched ) {
-				$clean[ $key ] = self::unwrap( $val );
+				$clean[ $key ] = self::unwrap( $val, $is_raw_wp_meta );
 			}
 		}
 		return $clean;
@@ -194,7 +208,7 @@ class SM_Meta_Filter {
 		$clean = array();
 		foreach ( (array) $raw_meta as $key => $val ) {
 			if ( ! self::is_blocked_key( $key ) && in_array( $key, $extra, true ) ) {
-				$clean[ $key ] = self::unwrap( $val );
+				$clean[ $key ] = self::unwrap( $val, true );
 			}
 		}
 		return $clean;
@@ -221,7 +235,7 @@ class SM_Meta_Filter {
 				continue;
 			}
 			if ( $auto_all_safe || in_array( $key, $extra, true ) ) {
-				$clean[ $key ] = self::unwrap( $val );
+				$clean[ $key ] = self::unwrap( $val, true );
 			}
 		}
 		return $clean;
@@ -246,7 +260,7 @@ class SM_Meta_Filter {
 				continue;
 			}
 			if ( $auto_all_safe || in_array( $key, $extra, true ) ) {
-				$clean[ $key ] = self::unwrap( $val );
+				$clean[ $key ] = self::unwrap( $val, true );
 			}
 		}
 		return $clean;
@@ -259,7 +273,7 @@ class SM_Meta_Filter {
 		$clean = array();
 		foreach ( (array) $raw_meta as $key => $val ) {
 			if ( in_array( $key, self::ALLOWED_SEO_META, true ) ) {
-				$clean[ $key ] = self::unwrap( $val );
+				$clean[ $key ] = self::unwrap( $val, true );
 			}
 		}
 		return $clean;

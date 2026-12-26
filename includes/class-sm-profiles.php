@@ -25,21 +25,42 @@ class SM_Profiles {
 		return isset( $all[ $slug ] ) && is_array( $all[ $slug ] ) ? $all[ $slug ] : null;
 	}
 
+	private static function build_safe_slug( $label, $fallback_prefix ) {
+		$ascii_only = trim( (string) preg_replace( '/[^a-zA-Z0-9_\- ]+/', '', (string) $label ) );
+		$slug       = sanitize_key( str_replace( ' ', '_', strtolower( $ascii_only ) ) );
+		if ( '' === $slug || preg_match( '/[^\x00-\x7F]/', (string) $label ) ) {
+			$prefix = '' !== $slug ? substr( $slug, 0, 20 ) . '_' : $fallback_prefix . '_';
+			$slug   = $prefix . substr( md5( (string) $label ), 0, 8 );
+		}
+		return $slug;
+	}
+
 	public static function save( $name, $config ) {
 		$name = sanitize_text_field( trim( (string) $name ) );
 		if ( '' === $name ) {
 			return array( 'success' => false, 'message' => 'نام پروفایل نمی‌تواند خالی باشد.' );
 		}
-		$slug = sanitize_key( sanitize_title( $name ) );
-		if ( '' === $slug ) {
-			$slug = 'profile_' . substr( md5( $name ), 0, 8 );
-		}
+		$slug = self::build_safe_slug( $name, 'profile' );
 		$all  = self::get_all();
+		$raw_cpt_meta   = isset( $config['custom_cpt_meta'] ) && is_array( $config['custom_cpt_meta'] ) ? $config['custom_cpt_meta'] : array();
+		$clean_cpt_meta = array();
+		foreach ( $raw_cpt_meta as $ck_slug => $ck_vals ) {
+			$k = sanitize_key( (string) $ck_slug );
+			if ( '' !== $k ) {
+				$clean_cpt_meta[ $k ] = SM_Meta_Filter::parse_custom_keys( $ck_vals );
+			}
+		}
 		$clean_cfg = array(
 			'features'              => isset( $config['features'] ) ? array_values( array_unique( array_filter( array_map( 'sanitize_key', (array) $config['features'] ) ) ) ) : array(),
 			'allowed_roles'         => SM_Security::sanitize_allowed_roles( isset( $config['allowed_roles'] ) ? $config['allowed_roles'] : array( 'customer' ), false ),
 			'selected_cpts'         => isset( $config['selected_cpts'] ) ? array_values( array_unique( array_filter( array_map( 'sanitize_key', (array) $config['selected_cpts'] ) ) ) ) : array(),
 			'enable_custom_meta'    => ! empty( $config['enable_custom_meta'] ),
+			'custom_user_meta'      => SM_Meta_Filter::parse_custom_keys( isset( $config['custom_user_meta'] ) ? $config['custom_user_meta'] : array() ),
+			'custom_product_meta'   => SM_Meta_Filter::parse_custom_keys( isset( $config['custom_product_meta'] ) ? $config['custom_product_meta'] : array() ),
+			'custom_post_meta'      => SM_Meta_Filter::parse_custom_keys( isset( $config['custom_post_meta'] ) ? $config['custom_post_meta'] : array() ),
+			'custom_cpt_meta'       => $clean_cpt_meta,
+			'custom_order_meta'     => SM_Meta_Filter::parse_custom_keys( isset( $config['custom_order_meta'] ) ? $config['custom_order_meta'] : array() ),
+			'custom_term_meta'      => SM_Meta_Filter::parse_custom_keys( isset( $config['custom_term_meta'] ) ? $config['custom_term_meta'] : array() ),
 			'export_label'          => isset( $config['export_label'] ) ? sanitize_title( (string) $config['export_label'] ) : '',
 			'export_published_only' => ! empty( $config['export_published_only'] ),
 			'export_empty_terms'    => ! isset( $config['export_empty_terms'] ) || ! empty( $config['export_empty_terms'] ),
@@ -83,15 +104,25 @@ class SM_Profiles {
 		return is_array( $all ) ? $all : array();
 	}
 
+	private static function url_origin_key( $url ) {
+		$p = @parse_url( (string) $url );
+		if ( ! is_array( $p ) || empty( $p['host'] ) ) {
+			return '';
+		}
+		$scheme = strtolower( isset( $p['scheme'] ) ? (string) $p['scheme'] : 'https' );
+		$host   = strtolower( rtrim( (string) $p['host'], '.' ) );
+		$host   = (string) preg_replace( '/^www\./i', '', $host );
+		$port   = isset( $p['port'] ) ? (int) $p['port'] : ( 'https' === $scheme ? 443 : 80 );
+		$path   = isset( $p['path'] ) ? rtrim( (string) $p['path'], '/' ) : '';
+		return $host . ':' . $port . $path;
+	}
+
 	public static function save_sync_target( $label, $target_cfg ) {
 		$label = sanitize_text_field( trim( (string) $label ) );
 		if ( '' === $label ) {
 			return array( 'success' => false, 'message' => 'نام مقصد همگام‌سازی الزامی است.' );
 		}
-		$id = sanitize_key( sanitize_title( $label ) );
-		if ( '' === $id ) {
-			$id = 'target_' . substr( md5( $label ), 0, 8 );
-		}
+		$id      = self::build_safe_slug( $label, 'target' );
 		$raw_url = isset( $target_cfg['remote_url'] ) ? trim( (string) $target_cfg['remote_url'] ) : '';
 		if ( '' !== $raw_url && ! preg_match( '#^https?://#i', $raw_url ) ) {
 			$raw_url = 'https://' . ltrim( $raw_url, '/' );
@@ -100,6 +131,9 @@ class SM_Profiles {
 		$secret     = isset( $target_cfg['shared_secret'] ) ? preg_replace( '/[^a-zA-Z0-9_\-]/', '', (string) $target_cfg['shared_secret'] ) : '';
 		if ( '' === $remote_url || strlen( $secret ) < 24 ) {
 			return array( 'success' => false, 'message' => 'آدرس مقصد معتبر و کلید مشترک حداقل ۲۴ کاراکتری الزامی است.' );
+		}
+		if ( function_exists( 'site_url' ) && self::url_origin_key( $remote_url ) === self::url_origin_key( site_url() ) ) {
+			return array( 'success' => false, 'message' => 'امکان ثبت آدرس خود سایت به عنوان مقصد همگام‌سازی وجود ندارد.' );
 		}
 		$all        = self::get_sync_targets();
 		$all[ $id ] = array(
@@ -128,6 +162,13 @@ class SM_Profiles {
 			unset( $all[ $id ] );
 			if ( function_exists( 'update_option' ) ) {
 				update_option( self::OPTION_SYNC_TARGETS, $all, false );
+			}
+			if ( class_exists( 'SM_Sync_Engine' ) && function_exists( 'get_option' ) && function_exists( 'update_option' ) ) {
+				$cur_sync = get_option( SM_Sync_Engine::OPTION_SETTINGS, array() );
+				if ( is_array( $cur_sync ) && isset( $cur_sync['active_target_id'] ) && $cur_sync['active_target_id'] === $id ) {
+					$cur_sync['active_target_id'] = '';
+					update_option( SM_Sync_Engine::OPTION_SETTINGS, $cur_sync, false );
+				}
 			}
 		}
 		return array( 'success' => true, 'targets' => array_values( $all ) );

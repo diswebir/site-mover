@@ -19,12 +19,14 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-release:
     name: Build & Publish WordPress Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -59,6 +61,10 @@ jobs:
             if (!preg_match("/^\\s*\\*\\s*Version:\\s*([^\\s]+)/mi", $c, $m)) { exit(1); }
             echo trim($m[1]);
           ')"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version '${VERSION}' in site-mover.php."
+            exit 1
+          fi
           TAG="v${VERSION}"
 
           if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "$TAG" ]; then
@@ -87,10 +93,12 @@ jobs:
 
       - name: Note skipped release
         if: steps.meta.outputs.should_release != 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           {
             echo "### Release Skipped"
-            echo "GitHub Release \`${{ steps.meta.outputs.tag }}\` already exists."
+            echo "GitHub Release \`${TAG}\` already exists."
             echo ""
             echo "To publish a new release, bump the version in \`site-mover.php\`, \`readme.txt\`, and \`languages/site-mover.pot\`, or run this workflow manually with \`force_rebuild: true\`."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -106,12 +114,14 @@ jobs:
       - name: Build WordPress-installable ZIP & release notes
         id: build
         if: steps.meta.outputs.should_release == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          OUTPUT="$(php .github/scripts/build-wp-zip.php --output-dir=dist --notes-file=dist/release-notes.md --expected-version='${{ steps.meta.outputs.version }}')"
+          OUTPUT="$(php .github/scripts/build-wp-zip.php --output-dir=dist --notes-file=dist/release-notes.md --expected-version="$VERSION")"
           echo "$OUTPUT"
-          echo "zip_path=dist/site-mover-${{ steps.meta.outputs.version }}.zip" >> "$GITHUB_OUTPUT"
-          echo "checksum_path=dist/site-mover-${{ steps.meta.outputs.version }}.zip.sha256" >> "$GITHUB_OUTPUT"
+          echo "zip_path=dist/site-mover-${VERSION}.zip" >> "$GITHUB_OUTPUT"
+          echo "checksum_path=dist/site-mover-${VERSION}.zip.sha256" >> "$GITHUB_OUTPUT"
           SHA256="$(echo "$OUTPUT" | grep '^SHA256=' | cut -d= -f2-)"
           FILE_COUNT="$(echo "$OUTPUT" | grep '^FILE_COUNT=' | cut -d= -f2-)"
           echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
@@ -123,12 +133,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
           ZIP_PATH: ${{ steps.build.outputs.zip_path }}
           CHECKSUM_PATH: ${{ steps.build.outputs.checksum_path }}
         run: |
           set -euo pipefail
           gh release create "$TAG" "$ZIP_PATH" "$CHECKSUM_PATH" \
-            --target "${{ github.sha }}" \
+            --target "$TARGET_SHA" \
             --title "Site Mover v${VERSION}" \
             --notes-file "dist/release-notes.md"
 
@@ -152,13 +163,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          FILE_COUNT: ${{ steps.build.outputs.file_count }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
         run: |
           set -euo pipefail
           RELEASE_URL="$(gh release view "$TAG" --json url -q .url)"
           {
             echo "### Published Release: \`${TAG}\`"
             echo "- **Release URL:** ${RELEASE_URL}"
-            echo "- **WordPress ZIP:** \`site-mover-${{ steps.meta.outputs.version }}.zip\` (${{ steps.build.outputs.file_count }} files)"
-            echo "- **Checksum file:** \`site-mover-${{ steps.meta.outputs.version }}.zip.sha256\`"
-            echo "- **SHA-256:** \`${{ steps.build.outputs.sha256 }}\`"
+            echo "- **WordPress ZIP:** \`site-mover-${VERSION}.zip\` (${FILE_COUNT} files)"
+            echo "- **Checksum file:** \`site-mover-${VERSION}.zip.sha256\`"
+            echo "- **SHA-256:** \`${SHA256}\`"
           } >> "$GITHUB_STEP_SUMMARY"

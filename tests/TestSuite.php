@@ -119,7 +119,8 @@ class SM_TDD_TestSuite {
 	public function test_f06_zip_packaging_and_clean_db_import() {
 		$this->assertTrue( class_exists( 'SM_Exporter' ) && class_exists( 'SM_Importer' ), 'Exporter and Importer classes must exist' );
 		$plugin_dir = dirname( __DIR__ ) . '/includes';
-		foreach ( glob( $plugin_dir . '/*.php' ) as $file ) {
+		$php_files = glob( $plugin_dir . '/*.php' );
+		foreach ( is_array( $php_files ) ? $php_files : array() as $file ) {
 			$code = file_get_contents( $file );
 			$this->assertFalse( (bool) preg_match( '/\b(DROP\s+TABLE|TRUNCATE\s+TABLE|ALTER\s+TABLE)\b/i', $code ), 'No destructive DDL allowed in ' . basename( $file ) );
 		}
@@ -1389,10 +1390,11 @@ class SM_TDD_TestSuite {
 		$res    = $engine->sync_single_item( 'trash', 4242, $settings, array( 'post_type' => 'product', 'slug' => 'gone-item', 'action' => 'trash' ) );
 		$this->assertFalse( ! empty( $res['success'] ), 'Simulated failed trash push must return failure' );
 
-		$q = SM_Sync_Engine::get_failed_queue();
-		$this->assertTrue( isset( $q['trash:4242'] ), 'Failed trash item must be stored in dead-letter queue' );
-		$this->assertEquals( 'trash', $q['trash:4242']['action'], 'Failed queue MUST preserve action=trash instead of overwriting with upsert' );
-		$this->assertTrue( ! empty( $q['trash:4242']['next_retry_at'] ) && $q['trash:4242']['next_retry_at'] > time(), 'Failed queue must schedule future exponential backoff timestamp' );
+		$q     = SM_Sync_Engine::get_failed_queue();
+		$q_key = substr( md5( 'http://127.0.0.1:8080' ), 0, 8 ) . ':trash:4242';
+		$this->assertTrue( isset( $q[ $q_key ] ), 'Failed trash item must be stored in dead-letter queue' );
+		$this->assertEquals( 'trash', $q[ $q_key ]['action'], 'Failed queue MUST preserve action=trash instead of overwriting with upsert' );
+		$this->assertTrue( ! empty( $q[ $q_key ]['next_retry_at'] ) && $q[ $q_key ]['next_retry_at'] > time(), 'Failed queue must schedule future exponential backoff timestamp' );
 
 		// Respect-backoff automated retry must skip item whose timer has not elapsed
 		SM_Mock_State::$http_force_fail = false;
@@ -1525,15 +1527,827 @@ class SM_TDD_TestSuite {
 		$pot       = file_get_contents( $root . '/languages/site-mover.pot' );
 		$uninstall = file_get_contents( $root . '/uninstall.php' );
 
-		$this->assertTrue( strpos( $main_php, "define( 'SM_VERSION', '7.0.0' );" ) !== false, 'SM_VERSION must be 7.0.0' );
-		$this->assertTrue( strpos( $main_php, 'Version:           7.0.0' ) !== false, 'Plugin header Version must be 7.0.0' );
-		$this->assertTrue( strpos( $readme, 'Stable tag: 7.0.0' ) !== false, 'readme.txt Stable tag must be 7.0.0' );
-		$this->assertTrue( strpos( $pot, 'Site Mover 7.0.0' ) !== false, '.pot version must be 7.0.0' );
-		foreach ( array( 'sm_migration_history', 'sm_import_journals', 'sm_saved_profiles', 'sm_sync_targets', 'sm_schedule_settings', 'sm_notification_settings' ) as $opt ) {
-			$this->assertTrue( strpos( $uninstall, $opt ) !== false, 'uninstall.php must clean up v7.0 option: ' . $opt );
+		$this->assertTrue( strpos( $main_php, "define( 'SM_VERSION', '7.0.1' );" ) !== false, 'SM_VERSION must be 7.0.1' );
+		$this->assertTrue( strpos( $main_php, 'Version:           7.0.1' ) !== false, 'Plugin header Version must be 7.0.1' );
+		$this->assertTrue( strpos( $readme, 'Stable tag: 7.0.1' ) !== false, 'readme.txt Stable tag must be 7.0.1' );
+		$this->assertTrue( strpos( $readme, '= 7.0.1 =' ) !== false, 'readme.txt changelog must include 7.0.1 section' );
+		$this->assertTrue( strpos( $pot, 'Site Mover 7.0.1' ) !== false, '.pot version must be 7.0.1' );
+		foreach ( array( 'sm_migration_history', 'sm_import_journals', 'sm_import_journal_', 'sm_saved_profiles', 'sm_sync_targets', 'sm_schedule_settings', 'sm_notification_settings' ) as $opt ) {
+			$this->assertTrue( strpos( $uninstall, $opt ) !== false, 'uninstall.php must clean up option: ' . $opt );
 		}
 	}
+
+	// =========================================================================
+	// 5-PERSONA STRICT AUDIT REGRESSION SUITE (v7.0.0)
+	// =========================================================================
+
+	public function test_audit_01_ssrf_cloud_metadata_and_obfuscated_urls() {
+		$this->assertTrue( SM_Security::is_cloud_metadata_url( 'http://169.254.169.254/latest/meta-data/' ), 'AWS/GCP IMDS IPv4 must be flagged as cloud metadata' );
+		$this->assertTrue( SM_Security::is_cloud_metadata_url( 'http://metadata.google.internal/computeMetadata/v1/' ), 'GCP metadata hostname must be flagged' );
+		$this->assertFalse( SM_Security::is_safe_remote_url( 'http://169.254.169.254/' ), 'is_safe_remote_url must block cloud metadata' );
+		$this->assertFalse( SM_Security::is_safe_remote_url( 'http://0251.0376.0251.0376/' ), 'Octal IP notation must be blocked' );
+		$this->assertFalse( SM_Security::is_safe_remote_url( 'http://0xa9fea9fe/' ), 'Hex IP notation must be blocked' );
+		$this->assertFalse( SM_Security::is_safe_remote_url( 'https://example.com\\@127.0.0.1/' ), 'Backslash URL confusion must be blocked' );
+		$this->assertFalse( SM_Security::is_safe_remote_url( 'http://[::ffff:169.254.169.254]/' ), 'IPv4-mapped IPv6 metadata must be blocked' );
+
+		SM_Sync_Engine::save_settings( array(
+			'mode'             => 'source',
+			'remote_url'       => 'http://169.254.169.254',
+			'shared_secret'    => str_repeat( 's', 32 ),
+			'allow_local_sync' => true,
+		) );
+		$engine = new SM_Sync_Engine();
+		$res    = $engine->send_signed_request( '/ping', array( 'ping' => true ), null, 'ping', 'http://169.254.169.254' );
+		$this->assertFalse( ! empty( $res['success'] ), 'send_signed_request must block cloud metadata even when allow_local_sync is true' );
+	}
+
+	public function test_audit_02_privileged_role_guard_and_double_extension_zip() {
+		$this->assertFalse( SM_Security::is_safe_zip_entry_path( 'media/shell.php.jpg' ), 'Double extension .php.jpg must be blocked in ZIP' );
+		$this->assertFalse( SM_Security::is_safe_zip_entry_path( 'media/avatar.phtml.png' ), 'Double extension .phtml.png must be blocked in ZIP' );
+		$this->assertFalse( SM_Security::is_safe_zip_entry_path( 'media/web.config' ), 'web.config must be blocked in ZIP' );
+		$this->assertFalse( SM_Security::is_safe_zip_entry_path( 'media/evil.phar.gif' ), 'Double extension .phar.gif must be blocked in ZIP' );
+		$this->assertTrue( SM_Security::is_safe_zip_entry_path( 'media/product-photo.v2.jpg' ), 'Normal multi-dot image filename must stay allowed' );
+
+		$roles = SM_Security::sanitize_allowed_roles( array( 'administrator', 'super_admin', 'customer' ), false );
+		$this->assertEquals( array( 'customer' ), $roles, 'Forbidden admin roles must be stripped' );
+		$user = new WP_User( array( 'ID' => 99, 'roles' => array( 'administrator' ) ) );
+		$this->assertFalse( SM_Security::is_user_eligible_for_migration( $user, array( 'customer' ) ), 'Administrator must never be eligible for migration' );
+	}
+
+	public function test_audit_03_crypto_verifier_iterations_and_public_random() {
+		$hex = SM_Crypto::secure_random_hex( 16 );
+		$this->assertTrue( is_string( $hex ) && 32 === strlen( $hex ), 'secure_random_hex must be public and return 32 hex chars' );
+
+		$verifier = SM_Crypto::create_passphrase_verifier( 'StrongPass!123' );
+		$this->assertTrue( SM_Crypto::verify_passphrase( 'StrongPass!123', $verifier ), 'Valid passphrase must verify' );
+
+		$tampered_iters = $verifier;
+		$tampered_iters['iterations'] = 10;
+		$this->assertFalse( SM_Crypto::verify_passphrase( 'StrongPass!123', $tampered_iters ), 'Verifier with downgraded iterations must be rejected' );
+
+		$env = SM_Crypto::encrypt_string( '{"ok":true}', 'StrongPass!123' );
+		$this->assertTrue( is_string( $env ) && SM_Crypto::is_encrypted_payload( $env ), 'AES-256-GCM envelope must be created' );
+		$raw = base64_decode( substr( $env, strlen( SM_Crypto::MAGIC_HEADER ) ), true );
+		$raw[30] = chr( ord( $raw[30] ) ^ 0xFF );
+		$bad_env = SM_Crypto::MAGIC_HEADER . base64_encode( $raw );
+		$this->assertFalse( SM_Crypto::decrypt_string( $bad_env, 'StrongPass!123' ), 'Tampered GCM auth tag must be rejected' );
+
+		$k1 = str_repeat( 'a', 32 );
+		$k2 = str_repeat( 'b', 32 );
+		SM_Crypto::set_anonymization_key( $k1 );
+		$a1 = SM_Crypto::anonymize_email( 'ali@example.com', 'seed-alpha' );
+		$a2 = SM_Crypto::anonymize_email( 'ali@example.com', 'seed-beta' );
+		SM_Crypto::set_anonymization_key( $k2 );
+		$a3 = SM_Crypto::anonymize_email( 'ali@example.com', 'seed-alpha' );
+		$this->assertEquals( $a1, $a2, 'Same email under same HMAC key must anonymize deterministically' );
+		$this->assertTrue( $a1 !== $a3, 'HMAC anonymize_email must differ across distinct anonymization keys' );
+	}
+
+	public function test_audit_04_redirects_injection_neutralization() {
+		$rmap = new SM_Redirects();
+		$rmap->record( '/old-item/', 'https://newshop.example.com/new-item/', 'product', 301 );
+		$rmap->record( '=CMD|calc!A0', 'https://newshop.example.com/+1+2', 'post', 301 );
+		$rmap->record( "/bad\nHeader set X-Evil 1", "https://newshop.example.com/ok\";evil{}", 'page', 301 );
+
+		$csv = $rmap->export_format( 'csv' );
+		$this->assertTrue( strpos( $csv['content'], "'=CMD" ) !== false || strpos( $csv['content'], "'/=CMD" ) !== false || strpos( $csv['content'], "/=CMD" ) !== false, 'CSV export must neutralize formula injection payloads safely' );
+
+		$ng = $rmap->export_format( 'nginx' );
+		$this->assertFalse( strpos( $ng['content'], "\nHeader set" ) !== false, 'Nginx export must strip newline directive injection' );
+		$this->assertFalse( strpos( $ng['content'], 'evil{}' ) !== false, 'Nginx export must strip braces/semicolons' );
+		$this->assertTrue( strpos( $ng['content'], '/old-item/' ) !== false, 'Normal redirect path must remain intact in Nginx export' );
+
+		$ht = $rmap->export_format( 'htaccess' );
+		$this->assertFalse( strpos( $ht['content'], "\nHeader set" ) !== false, 'htaccess export must strip newline directive injection' );
+	}
+
+	public function test_audit_05_report_builder_redacts_secrets() {
+		$html = SM_Report_Builder::build_printable_html( array(
+			'source_site'           => 'https://oldshop.example.com',
+			'shared_secret'         => 'SUPER_SECRET_SYNC_TOKEN_9876543210',
+			'encryption_passphrase' => 'MyTopSecretPass!',
+			'settings'              => array( 'shared_secret' => 'NESTED_SECRET_XYZ_123456789' ),
+			'stats'                 => array( 'posts' => array( 'created' => 5 ) ),
+		) );
+		$this->assertFalse( strpos( $html, 'SUPER_SECRET_SYNC_TOKEN_9876543210' ) !== false, 'HTML report must redact top-level shared_secret' );
+		$this->assertFalse( strpos( $html, 'MyTopSecretPass!' ) !== false, 'HTML report must redact encryption_passphrase' );
+		$this->assertFalse( strpos( $html, 'NESTED_SECRET_XYZ_123456789' ) !== false, 'HTML report must redact nested shared_secret' );
+	}
+
+	public function test_audit_06_url_remapper_boundaries_ports_and_gallery() {
+		$remapper = new SM_URL_Remapper( 'https://oldshop.example.com:8443', 'https://newshop.example.com' );
+		$remapper->register_attachment_id( 11, 211 );
+		$remapper->register_attachment_id( 12, 212 );
+		$in  = '<a href="https://oldshop.example.com:8443/shop">A</a> '
+			. '<a href="https://oldshop.example.com.evil.com/phish">B</a> '
+			. '[gallery ids="11,12"] '
+			. '<!-- wp:gallery {"ids":[11,12]} -->';
+		$out = $remapper->remap_content( $in );
+		$this->assertTrue( strpos( $out, 'https://newshop.example.com/shop' ) !== false, 'URL with port must remap cleanly' );
+		$this->assertTrue( strpos( $out, 'https://oldshop.example.com.evil.com/phish' ) !== false, 'Superdomain must NOT be corrupted by prefix replacement' );
+		$this->assertTrue( strpos( $out, '[gallery ids="211,212"]' ) !== false, 'Classic gallery shortcode IDs must remap' );
+		$this->assertTrue( strpos( $out, '"ids":[211,212]' ) !== false, 'Gutenberg gallery IDs must remap' );
+	}
+
+	public function test_audit_07_media_filter_extract_urls_and_suffix_stripping() {
+		$filter = new SM_Media_Filter();
+		$html   = '<img data-src="https://oldshop.example.com/wp-content/uploads/2026/05/hero-scaled.jpg" '
+			. 'srcset="https://oldshop.example.com/wp-content/uploads/2026/05/thumb-300x300.jpg 300w" />'
+			. '<div style="background:url(https://oldshop.example.com/wp-content/uploads/2026/05/bg.png)"></div>';
+		$urls = $filter->extract_urls_from_html( $html );
+		$this->assertEquals( 3, count( $urls ), 'extract_urls_from_html must extract data-src, srcset, and CSS url() without regex errors' );
+		$this->assertTrue( in_array( 'https://oldshop.example.com/wp-content/uploads/2026/05/hero-scaled.jpg', $urls, true ), 'Must capture data-src URL' );
+		$this->assertTrue( in_array( 'https://oldshop.example.com/wp-content/uploads/2026/05/thumb-300x300.jpg', $urls, true ), 'Must capture srcset URL' );
+	}
+
+	public function test_audit_08_meta_filter_flat_sync_vs_raw_wp_meta() {
+		$flat_user  = array( 'billing_phone' => '09121112233', 'billing_custom_arr' => array( 'a' => '1', 'b' => '2' ), 'wp_capabilities' => array( 'administrator' => true ) );
+		$clean_user = SM_Meta_Filter::filter_user_meta( $flat_user, array( 'billing_custom_arr' ), true, false );
+		$this->assertEquals( array( 'a' => '1', 'b' => '2' ), $clean_user['billing_custom_arr'], 'filter_user_meta with is_raw_wp_meta=false must preserve nested flat array' );
+		$this->assertFalse( isset( $clean_user['wp_capabilities'] ), 'wp_capabilities must always be blocked' );
+
+		$flat_order  = array( '_zarinpal_authority' => 'A000123', '_custom_order_arr' => array( 'x' => 10 ), '_edit_lock' => '123:1' );
+		$clean_order = SM_Meta_Filter::filter_order_meta( $flat_order, array( '_custom_order_arr' ), false );
+		$this->assertEquals( array( 'x' => 10 ), $clean_order['_custom_order_arr'], 'filter_order_meta with is_raw_wp_meta=false must preserve nested flat array' );
+		$this->assertFalse( isset( $clean_order['_edit_lock'] ), 'Internal WP lock meta must be excluded' );
+	}
+
+	public function test_audit_09_importer_merge_meta_arrays_and_permalink_sanitize() {
+		$pid = wp_insert_post( array( 'post_type' => 'post', 'post_title' => 'Keep', 'post_name' => 'merge-arr-test', 'post_status' => 'publish' ) );
+		update_post_meta( $pid, 'keep_arr', array( 'orig' => 1 ) );
+
+		$imp = new SM_Importer();
+		$imp->set_conflict_policy( 'merge_meta' );
+		$imp->import_posts( array(
+			array(
+				'old_id'      => 777,
+				'post_title'  => 'New',
+				'post_name'   => 'merge-arr-test',
+				'post_status' => 'publish',
+				'custom_meta' => array(
+					'keep_arr' => array( 'overwrite' => 2 ),
+					'add_arr'  => array( 'added' => 3 ),
+				),
+			),
+		), new SM_URL_Remapper( 'https://old.test', 'https://new.test' ), 1, false, array( 'posts' => true ) );
+
+		$this->assertEquals( array( 'orig' => 1 ), get_post_meta( $pid, 'keep_arr', true ), 'merge_meta must keep existing non-empty array' );
+		$this->assertEquals( array( 'added' => 3 ), get_post_meta( $pid, 'add_arr', true ), 'merge_meta must add missing array meta' );
+
+		$imp->import_site_settings( array( 'options' => array( 'permalink_structure' => "/%postname%/<script>alert(1)</script>\r\n" ) ), false );
+		$saved_ps = (string) get_option( 'permalink_structure', '' );
+		$this->assertFalse( strpos( $saved_ps, '<script>' ) !== false, 'permalink_structure must sanitize scripts/control chars' );
+	}
+
+	public function test_audit_10_rollback_skips_admins_and_existing_records() {
+		$admin_id = wp_insert_user( array( 'user_login' => 'rootadmin', 'user_email' => 'root@test.com', 'role' => 'administrator' ) );
+		$keep_pid = wp_insert_post( array( 'post_type' => 'post', 'post_title' => 'Existing', 'post_status' => 'publish' ) );
+		$del_pid  = wp_insert_post( array( 'post_type' => 'post', 'post_title' => 'Created', 'post_status' => 'publish' ) );
+		$aid      = wp_insert_attachment( array(), SM_Mock_State::$upload_basedir . '/rb-temp.jpg' );
+
+		$jid = 'rb_audit_test';
+		update_option( SM_Rollback::OPTION_JOURNALS, array(
+			$jid => array(
+				'journal_id'  => $jid,
+				'rolled_back' => false,
+				'total_items' => 3,
+				'entities'    => array(
+					'users'     => array( $admin_id ),
+					'posts'     => array( $del_pid ),
+					'media'     => array( $aid ),
+					'products'  => array(),
+					'pages'     => array(),
+					'orders'    => array(),
+					'coupons'   => array(),
+					'reviews'   => array(),
+					'terms'     => array(),
+					'nav_menus' => array(),
+				),
+			),
+		) );
+
+		$res = SM_Rollback::execute_rollback( $jid, false );
+		$this->assertTrue( ! empty( $res['success'] ), 'Rollback must succeed' );
+		$this->assertTrue( isset( SM_Mock_State::$users[ $admin_id ] ), 'Rollback must never delete administrators' );
+		$this->assertTrue( isset( SM_Mock_State::$posts[ $keep_pid ] ), 'Rollback must keep untouched posts' );
+		$this->assertFalse( isset( SM_Mock_State::$posts[ $del_pid ] ), 'Rollback must delete journaled created post' );
+		$this->assertFalse( isset( SM_Mock_State::$attachments[ $aid ] ), 'Rollback must delete journaled attachment' );
+	}
+
+	public function test_audit_11_sync_v2_signature_endpoint_binding_and_v1_compat() {
+		$secret   = str_repeat( 'k', 32 );
+		$settings = array( 'mode' => 'destination', 'shared_secret' => $secret, 'allowed_source_url' => 'https://oldshop.example.com' );
+		$ts       = (string) time();
+		$nonce    = 'nonceV2BindTest123456';
+		$body     = SM_Security::safe_json_encode( array( 'ping' => true, 'from' => 'https://oldshop.example.com' ) );
+		$sig_v1   = SM_Sync_Engine::compute_signature( $ts, $nonce, $body, $secret );
+		$sig_v2   = SM_Sync_Engine::compute_signature_v2( $ts, $nonce, '/ping', 'oldshop.example.com', $body, $secret );
+
+		$ok_v2 = SM_Sync_Engine::verify_incoming_signature( $ts, $nonce, $sig_v1, 'https://oldshop.example.com', $body, $settings, '/ping', $sig_v2 );
+		$this->assertTrue( ! empty( $ok_v2['valid'] ), 'Valid v2 signature bound to /ping must pass' );
+
+		$bad_ep = SM_Sync_Engine::verify_incoming_signature( $ts, 'nonceV2CrossEp1234567', $sig_v1, 'https://oldshop.example.com', $body, $settings, '/sync', $sig_v2 );
+		$this->assertFalse( ! empty( $bad_ep['valid'] ), 'v2 signature created for /ping must be rejected on /sync' );
+
+		$nonce_v1 = 'nonceV1CompatTest1234';
+		$sig_v1_c = SM_Sync_Engine::compute_signature( $ts, $nonce_v1, $body, $secret );
+		$ok_v1    = SM_Sync_Engine::verify_incoming_signature( $ts, $nonce_v1, $sig_v1_c, 'https://oldshop.example.com', $body, $settings );
+		$this->assertTrue( ! empty( $ok_v1['valid'] ), 'Legacy v1 signature without v2 header must stay backwards-compatible' );
+	}
+
+	public function test_audit_12_sync_replay_lock_blocks_duplicates() {
+		$rkey = 'sm_sync_rl_' . md5( 'unique-audit-nonce-12' );
+		$this->assertTrue( SM_Sync_Engine::acquire_replay_lock( $rkey ), 'First acquire_replay_lock must succeed' );
+		$this->assertFalse( SM_Sync_Engine::acquire_replay_lock( $rkey ), 'Second acquire_replay_lock with same nonce must fail' );
+		$this->assertTrue( isset( SM_Mock_State::$options[ $rkey ] ), 'Live replay lock option must remain intact' );
+	}
+
+	public function test_audit_13_sync_enqueue_opposite_action_invalidation() {
+		SM_Sync_Engine::save_settings( array(
+			'mode'          => 'source',
+			'remote_url'    => 'https://newshop.example.com',
+			'shared_secret' => str_repeat( 'q', 32 ),
+		) );
+		$engine = new SM_Sync_Engine();
+		$prop   = new ReflectionProperty( 'SM_Sync_Engine', 'queue' );
+		$prop->setAccessible( true );
+		$prop->setValue( null, array() );
+		$ref = new ReflectionMethod( $engine, 'enqueue_change' );
+		$ref->setAccessible( true );
+
+		$ref->invoke( $engine, 'post', 555, 'upsert' );
+		$ref->invoke( $engine, 'trash', 555, 'trash', array( 'post_type' => 'post' ) );
+		$q1 = $prop->getValue( null );
+		$this->assertFalse( isset( $q1['post:555'] ), 'Queueing trash must remove pending upsert for same post' );
+		$this->assertTrue( isset( $q1['trash:555'] ), 'Pending trash entry must exist' );
+
+		$ref->invoke( $engine, 'post', 555, 'upsert' );
+		$q2 = $prop->getValue( null );
+		$this->assertFalse( isset( $q2['trash:555'] ), 'Queueing upsert must remove pending trash for same post' );
+		$this->assertTrue( isset( $q2['post:555'] ), 'Pending upsert entry must exist' );
+		$prop->setValue( null, array() );
+	}
+
+	public function test_audit_14_sync_inventory_rejects_ping_and_log_truncates() {
+		$secret = str_repeat( 'z', 32 );
+		SM_Sync_Engine::save_settings( array( 'mode' => 'destination', 'shared_secret' => $secret ) );
+		$engine = new SM_Sync_Engine();
+		$body   = SM_Security::safe_json_encode( array( 'ping' => true, 'from' => 'https://oldshop.example.com' ) );
+		$ts     = (string) time();
+		$nonce  = 'nonceInvPingBlock1234';
+		$sig    = SM_Sync_Engine::compute_signature( $ts, $nonce, $body, $secret );
+		$sig_v2 = SM_Sync_Engine::compute_signature_v2( $ts, $nonce, '/inventory', 'oldshop.example.com', $body, $secret );
+
+		$resp = $engine->rest_handle_inventory( new WP_REST_Request( array(
+			'x-sm-timestamp'    => $ts,
+			'x-sm-nonce'        => $nonce,
+			'x-sm-signature'    => $sig,
+			'x-sm-signature-v2' => $sig_v2,
+			'x-sm-source'       => 'https://oldshop.example.com',
+		), $body ) );
+		$this->assertEquals( 400, $resp->get_status(), '/inventory must reject ping payloads with HTTP 400' );
+
+		SM_Sync_Engine::clear_logs();
+		SM_Sync_Engine::record_log( str_repeat( 'd', 60 ), str_repeat( 'e', 80 ), str_repeat( 'l', 250 ), 'ok', str_repeat( 'm', 900 ), 12 );
+		$logs = SM_Sync_Engine::get_logs();
+		$this->assertEquals( 24, strlen( $logs[0]['direction'] ), 'record_log must truncate direction to 24 chars' );
+		$this->assertEquals( 40, strlen( $logs[0]['entity'] ), 'record_log must truncate entity to 40 chars' );
+		$this->assertEquals( 160, strlen( $logs[0]['label'] ), 'record_log must truncate label to 160 chars' );
+		$this->assertEquals( 500, strlen( $logs[0]['message'] ), 'record_log must truncate message to 500 chars' );
+	}
+
+	public function test_audit_15_sync_diff_truncated_suppresses_false_orphans() {
+		$src = array(
+			'posts' => array(
+				'id'          => 'posts',
+				'entity'      => 'post',
+				'title'       => 'Posts',
+				'truncated'   => true,
+				'total_count' => 2000,
+				'items'       => array(
+					array( 'id' => 1, 'slug' => 'a', 'title' => 'A', 'business_key' => 'a', 'hash' => 'f1' ),
+				),
+			),
+		);
+		$dst = array(
+			'posts' => array(
+				'id'          => 'posts',
+				'entity'      => 'post',
+				'title'       => 'Posts',
+				'truncated'   => false,
+				'total_count' => 2,
+				'items'       => array(
+					array( 'id' => 10, 'source_id' => 1, 'slug' => 'a', 'title' => 'A', 'business_key' => 'a', 'hash' => 'f1' ),
+					array( 'id' => 11, 'source_id' => 2, 'slug' => 'b', 'title' => 'B', 'business_key' => 'b', 'hash' => 'f2' ),
+				),
+			),
+		);
+		$diff = SM_Sync_Diff::compare_inventories( $src, $dst );
+		$this->assertEquals( 1, (int) $diff['summary']['truncated_sections'], 'truncated_sections count must be exposed in summary' );
+		$this->assertEquals( 0, (int) $diff['summary']['orphans'], 'Orphan classification must be suppressed when either side is truncated' );
+	}
+
+	public function test_audit_16_sync_diff_one_to_one_match_and_parent_order() {
+		$src = array(
+			'pages' => array(
+				'id'    => 'pages',
+				'entity'=> 'page',
+				'title' => 'Pages',
+				'items' => array(
+					array( 'id' => 2, 'slug' => 'child', 'parent_slug' => 'parent', 'path_key' => 'parent/child', 'title' => 'Child', 'business_key' => 'parent/child', 'hash' => 'c1' ),
+					array( 'id' => 1, 'slug' => 'parent', 'parent_slug' => '', 'path_key' => 'parent', 'title' => 'Parent', 'business_key' => 'parent', 'hash' => 'p1' ),
+					array( 'id' => 3, 'slug' => 'dup', 'parent_slug' => '', 'path_key' => 'dup', 'title' => 'Dup1', 'business_key' => 'dup', 'hash' => 'd1' ),
+					array( 'id' => 4, 'slug' => 'dup', 'parent_slug' => '', 'path_key' => 'dup', 'title' => 'Dup2', 'business_key' => 'dup', 'hash' => 'd1' ),
+				),
+			),
+		);
+		$dst = array(
+			'pages' => array(
+				'id'    => 'pages',
+				'entity'=> 'page',
+				'title' => 'Pages',
+				'items' => array(
+					array( 'id' => 99, 'slug' => 'dup', 'parent_slug' => '', 'path_key' => 'dup', 'title' => 'Dup1', 'business_key' => 'dup', 'hash' => 'd1' ),
+				),
+			),
+		);
+		$diff  = SM_Sync_Diff::compare_inventories( $src, $dst );
+		$items = $diff['sections'][0]['items'];
+		$this->assertEquals( 1, (int) $diff['summary']['synced'], 'Only one source item may match a single destination item' );
+		$this->assertEquals( 3, (int) $diff['summary']['missing'], 'Second duplicate source item must remain missing (1-to-1 matching)' );
+		$parent_pos = -1;
+		$child_pos  = -1;
+		foreach ( $items as $idx => $row ) {
+			if ( 'parent' === $row['slug'] ) { $parent_pos = $idx; }
+			if ( 'child' === $row['slug'] ) { $child_pos = $idx; }
+		}
+		$this->assertTrue( $parent_pos >= 0 && $child_pos > $parent_pos, 'Parent page must sort before child page' );
+	}
+
+	public function test_audit_17_profiles_persian_slug_uniqueness_and_custom_meta() {
+		$r1 = SM_Profiles::save( 'پروفایل فروشگاهی اول', array(
+			'features'            => array( 'products' ),
+			'enable_custom_meta'  => true,
+			'custom_product_meta' => array( '_warranty_code' ),
+		) );
+		$r2 = SM_Profiles::save( 'پروفایل فروشگاهی دوم', array(
+			'features' => array( 'orders' ),
+		) );
+		$this->assertTrue( ! empty( $r1['success'] ) && ! empty( $r2['success'] ), 'Persian profile saves must succeed' );
+		$this->assertTrue( $r1['profile']['slug'] !== $r2['profile']['slug'], 'Distinct Persian profile names must generate distinct slugs' );
+		$this->assertEquals( array( '_warranty_code' ), $r1['profile']['config']['custom_product_meta'], 'Saved profile must persist custom meta keys' );
+	}
+
+	public function test_audit_18_scheduler_override_cfg_and_marker_retention() {
+		SM_Scheduler::save_notification_settings( array(
+			'email_enabled'   => false,
+			'email_to'        => 'saved@example.com',
+			'webhook_enabled' => false,
+		) );
+		$res = SM_Scheduler::send_notification( 'test', 'Title', 'Body', array(), true, array(
+			'email_enabled'   => true,
+			'email_to'        => 'override@example.com',
+			'webhook_enabled' => false,
+		) );
+		$this->assertTrue( ! empty( $res['email'] ), 'send_notification must honor override_cfg email' );
+		$this->assertEquals( 'override@example.com', SM_Mock_State::$emails[0]['to'], 'Email must go to override address' );
+		$saved = SM_Scheduler::get_notification_settings();
+		$this->assertEquals( 'saved@example.com', $saved['email_to'], 'override_cfg must not mutate saved notification settings' );
+
+		$tmp = SM_Mock_State::$upload_basedir . '/site-mover-tmp';
+		SM_Security::cleanup_directory( $tmp );
+		wp_mkdir_p( $tmp . '/export_manual_1' );
+		wp_mkdir_p( $tmp . '/export_sched_old' );
+		wp_mkdir_p( $tmp . '/export_sched_new' );
+		file_put_contents( $tmp . '/export_sched_old/.sm-scheduled', '1' );
+		file_put_contents( $tmp . '/export_sched_new/.sm-scheduled', '1' );
+		file_put_contents( $tmp . '/export_sched_old/backup.zip', 'zip1' );
+		file_put_contents( $tmp . '/export_sched_new/backup.zip', 'zip2' );
+		touch( $tmp . '/export_sched_old', time() - 3600 );
+		touch( $tmp . '/export_sched_new', time() );
+
+		$pruned = SM_Scheduler::prune_scheduled_archives( 1 );
+		$this->assertEquals( 1, $pruned, 'Retention must prune only older scheduled export' );
+		$this->assertTrue( is_dir( $tmp . '/export_manual_1' ), 'Manual export without .sm-scheduled marker must be preserved' );
+		$this->assertFalse( is_dir( $tmp . '/export_sched_old' ), 'Old scheduled export must be pruned' );
+		$this->assertTrue( is_dir( $tmp . '/export_sched_new' ), 'Newest scheduled export must be kept' );
+	}
+
+	public function test_audit_19_admin_php_contract_hardening() {
+		$admin_php = file_get_contents( dirname( __DIR__ ) . '/includes/class-sm-admin.php' );
+		$this->assertTrue( strpos( $admin_php, "sm_download_zip_nonce" ) !== false, 'Admin must use dedicated sm_download_zip_nonce' );
+		$this->assertTrue( strpos( $admin_php, "sm_export_nonce_field" ) !== false && strpos( $admin_php, "sm_import_nonce_field" ) !== false, 'Export and import forms must use unique nonce field IDs' );
+		$this->assertTrue( strpos( $admin_php, 'type="password" id="sm-sync-secret"' ) !== false, 'Shared secret input must be masked as password by default' );
+		$this->assertTrue( strpos( $admin_php, 'Referrer-Policy: no-referrer' ) !== false, 'ZIP download must send Referrer-Policy: no-referrer' );
+		$this->assertTrue( strpos( $admin_php, 'filename*=UTF-8\\\'\\\'' ) !== false, 'ZIP download must send RFC 5987 UTF-8 filename' );
+		$step2_pos = strpos( $admin_php, 'id="sm-import-step2"' );
+		$red_pos   = strpos( $admin_php, 'id="sm-import-redirects-box"' );
+		$this->assertTrue( false !== $step2_pos && false !== $red_pos && strpos( $admin_php, "</div>\n\t\t\t\t\t\t<div id=\"sm-import-redirects-box\"" ) !== false, '#sm-import-redirects-box must sit outside #sm-import-step2' );
+	}
+
+	public function test_audit_20_admin_js_and_release_yml_contracts() {
+		$root        = dirname( __DIR__ );
+		$admin_js    = file_get_contents( $root . '/assets/js/admin.js' );
+		$release_yml = file_get_contents( $root . '/.github/workflows/release.yml' );
+
+		$this->assertFalse( strpos( $admin_js, '+ err.message +' ) !== false, 'admin.js must never contain literal + err.message +' );
+		$this->assertTrue( strpos( $admin_js, 'redactSensitiveData' ) !== false, 'admin.js must redact sensitive keys in setLog' );
+		$this->assertTrue( strpos( $admin_js, 'Array.from(btn.childNodes)' ) !== false, 'withButtonBusy must preserve DOM nodes instead of innerHTML' );
+		$this->assertTrue( strpos( $admin_js, 'noRetry = true' ) !== false, 'postAjax must avoid retrying JSON parse errors' );
+		$this->assertTrue( strpos( $release_yml, 'contents: read' ) !== false, 'release.yml must restrict workflow permissions to contents: read' );
+		$in_run = false;
+		$bad_interp = false;
+		foreach ( preg_split( '/\r?\n/', $release_yml ) as $line ) {
+			if ( preg_match( '/^\s*run:\s*\|/', $line ) ) {
+				$in_run = true;
+				continue;
+			}
+			if ( $in_run ) {
+				if ( preg_match( '/^\s*-\s+name:|^\s*(env|uses|with|if|id):/', $line ) ) {
+					$in_run = false;
+					continue;
+				}
+				if ( strpos( $line, '${{ steps.' ) !== false || strpos( $line, '${{ github.sha' ) !== false ) {
+					$bad_interp = true;
+				}
+			} elseif ( preg_match( '/^\s*run:.*\$\{\{\s*(steps\.|github\.sha)/', $line ) ) {
+				$bad_interp = true;
+			}
+		}
+		$this->assertFalse( $bad_interp, 'release.yml must not interpolate steps outputs or github.sha directly into run scripts' );
+	}
+
+	public function test_audit_21_cloud_metadata_obfuscated_and_ipv6_ssrf() {
+		SM_Mock_State::reset( 'https://shop.example.com' );
+		$blocked = array(
+			'http://0251.0376.0251.0254/latest/meta-data/',
+			'http://0xa9fea9fe/latest/meta-data/',
+			'http://2852039166/latest/meta-data/',
+			'http://169.254.43518/',
+			'http://ok@169.254.169.254/',
+			'http://[fe80::1%25eth0]/',
+			'http://[fd00:ec2:0:0::254]/latest/meta-data/',
+			'http://[::ffff:100.100.100.200]/',
+			'http://[64:ff9b::169.254.169.254]/',
+			'http://100.100.100.200/latest/meta-data/',
+			'http://169.254.169.254\\@example.com/',
+		);
+		foreach ( $blocked as $url ) {
+			$this->assertTrue( SM_Security::is_cloud_metadata_url( $url ), 'Must block metadata bypass URL: ' . $url );
+		}
+		$this->assertFalse( SM_Security::is_cloud_metadata_url( 'http://127.0.0.1:8080/wp-json/' ), 'Local loopback IPv4 must still be allowed when local opt-in is enabled' );
+		$this->assertFalse( SM_Security::is_cloud_metadata_url( 'http://localhost:8080/wp-json/' ), 'localhost must still be allowed when local opt-in is enabled' );
+		$this->assertFalse( SM_Security::is_cloud_metadata_url( 'http://192.168.1.5/' ), 'LAN IPv4 must still be allowed for is_cloud_metadata_url' );
+
+		$res_scheme = SM_Scheduler::send_notification(
+			'export',
+			'Test',
+			'Msg',
+			array( 'shared_secret' => 'topsecret123', 'nested' => array( 'api_token' => 'tok999' ) ),
+			true,
+			array( 'webhook_enabled' => true, 'webhook_url' => 'file:///etc/passwd', 'allow_local_webhook' => true )
+		);
+		$this->assertFalse( $res_scheme['webhook'], 'file:// webhook must be blocked even with allow_local_webhook=true' );
+
+		$res_redact = SM_Scheduler::send_notification(
+			'export',
+			'Test',
+			'Msg',
+			array( 'shared_secret' => 'topsecret123', 'nested' => array( 'api_token' => 'tok999' ), 'ok_field' => 'hello' ),
+			true,
+			array( 'webhook_enabled' => true, 'webhook_url' => 'http://127.0.0.1:8080/hook', 'allow_local_webhook' => true )
+		);
+		$this->assertTrue( $res_redact['webhook'], 'Local http webhook should succeed with allow_local_webhook=true' );
+		$last_body = isset( SM_Mock_State::$http_calls[0]['args']['body'] ) ? (string) SM_Mock_State::$http_calls[0]['args']['body'] : '';
+		$this->assertFalse( strpos( $last_body, 'topsecret123' ) !== false, 'Webhook context must redact shared_secret' );
+		$this->assertFalse( strpos( $last_body, 'tok999' ) !== false, 'Webhook context must redact nested api_token' );
+		$this->assertTrue( strpos( $last_body, '[REDACTED]' ) !== false, 'Webhook context must contain [REDACTED]' );
+		$this->assertTrue( strpos( $last_body, 'hello' ) !== false, 'Webhook context must preserve non-secret fields' );
+	}
+
+	public function test_audit_22_privileged_user_and_password_hash_guards() {
+		SM_Mock_State::reset( 'https://shop.example.com' );
+		$custom_priv = new WP_User( array(
+			'ID'         => 701,
+			'user_login' => 'ops_mgr',
+			'user_email' => 'ops@example.com',
+			'roles'      => array( 'store_ops' ),
+			'allcaps'    => array( 'manage_options' => true ),
+		) );
+		$normal_cust = new WP_User( array(
+			'ID'         => 702,
+			'user_login' => 'buyer',
+			'user_email' => 'buyer@example.com',
+			'roles'      => array( 'customer' ),
+			'allcaps'    => array( 'read' => true ),
+		) );
+		SM_Mock_State::$users[701] = $custom_priv;
+		SM_Mock_State::$users[702] = $normal_cust;
+		$this->assertTrue( SM_Security::is_privileged_user( $custom_priv ), 'Custom role with manage_options must be flagged privileged' );
+		$this->assertTrue( SM_Security::is_privileged_user( 701 ), 'Numeric ID lookup must flag privileged user' );
+		$this->assertFalse( SM_Security::is_privileged_user( $normal_cust ), 'Regular customer must not be flagged privileged' );
+
+		$imp = new SM_Importer();
+		$col = $imp->import_single_user( array( 'old_id' => 99, 'user_email' => 'ops@example.com', 'user_login' => 'ops_imp', 'roles' => array( 'customer' ) ), array( 'customer' ), false );
+		$this->assertEquals( 'admin_collision_blocked', $col['action'], 'Importer must block collision with custom privileged role' );
+		$ord_cid = $imp->resolve_order_customer_id( array( 'customer_id' => 0, 'customer_email' => 'ops@example.com' ) );
+		$this->assertEquals( 0, $ord_cid, 'resolve_order_customer_id must refuse custom privileged user' );
+
+		$sync_code = file_get_contents( dirname( __DIR__ ) . '/includes/class-sm-sync-engine.php' );
+		$this->assertTrue( strpos( $sync_code, 'SM_Security::is_valid_password_hash( $u[\'user_pass\'] )' ) !== false, 'SM_Sync_Engine must validate user_pass hash before direct DB update' );
+		$this->assertTrue( strpos( $sync_code, 'send_email_change_email' ) !== false, 'SM_Sync_Engine must suppress email-change notification during user sync update' );
+	}
+
+	public function test_audit_23_bare_url_media_extraction_and_utf8_remapper() {
+		SM_Mock_State::reset( 'https://oldshop.example.com' );
+		$mf = new SM_Media_Filter();
+		$bare_single = 'https://oldshop.example.com/wp-content/uploads/2026/05/guide.pdf';
+		$u1 = $mf->extract_urls_from_html( $bare_single );
+		$this->assertTrue( in_array( $bare_single, $u1, true ), 'extract_urls_from_html must extract single bare upload URL' );
+
+		$inline_blob = 'Download from https://oldshop.example.com/wp-content/uploads/2026/05/manual.zip, thanks.';
+		$u2 = $mf->extract_urls_from_html( $inline_blob );
+		$this->assertTrue( in_array( 'https://oldshop.example.com/wp-content/uploads/2026/05/manual.zip', $u2, true ), 'extract_urls_from_html must extract inline bare https:// upload URL without trailing punctuation' );
+
+		$remapper = new SM_URL_Remapper( 'https://oldshop.example.com', 'https://newshop.example.com' );
+		$raw_fa   = 'https://oldshop.example.com/wp-content/uploads/2026/05/کفش-ورزشی.jpg';
+		$new_fa   = 'https://newshop.example.com/wp-content/uploads/2026/05/shoe-123.jpg';
+		$remapper->register_media_url( $raw_fa, $new_fa );
+		$enc_upper = 'https://oldshop.example.com/wp-content/uploads/2026/05/' . rawurlencode( 'کفش-ورزشی.jpg' );
+		$enc_lower = preg_replace_callback( '/%[0-9A-F]{2}/', function ( $m ) { return strtolower( $m[0] ); }, $enc_upper );
+		$this->assertEquals( $new_fa, $remapper->remap_content( $enc_upper ), 'Remapper must remap uppercase percent-encoded UTF-8 media URL' );
+		$this->assertEquals( $new_fa, $remapper->remap_content( $enc_lower ), 'Remapper must remap lowercase percent-encoded UTF-8 media URL' );
+
+		$custom_old = 'https://oldshop.example.com/media-assets/uploads/2026/01/logo.png';
+		$custom_new = 'https://newshop.example.com/wp-content/uploads/2026/01/logo.png';
+		$remapper->register_media_url( $custom_old, $custom_new );
+		$this->assertEquals( '<img src="' . $custom_new . '">', $remapper->remap_content( '<img src="/media-assets/uploads/2026/01/logo.png">' ), 'Remapper must remap relative path from custom source upload prefix' );
+	}
+
+	public function test_audit_24_exporter_custom_order_meta_no_fatal_and_shipping_tax_key() {
+		$root      = dirname( __DIR__ );
+		$exp_code  = file_get_contents( $root . '/includes/class-sm-exporter.php' );
+		$imp_code  = file_get_contents( $root . '/includes/class-sm-importer.php' );
+		$sync_code = file_get_contents( $root . '/includes/class-sm-sync-engine.php' );
+
+		$this->assertFalse( strpos( $exp_code, 'SM_Meta_Filter::unwrap(' ) !== false, 'Exporter must never call private SM_Meta_Filter::unwrap()' );
+		$this->assertTrue( strpos( $exp_code, "'taxes'" ) !== false, 'Exporter must export line/fee taxes' );
+		$this->assertTrue( strpos( $exp_code, "'meta'         => \$ship_meta" ) !== false, 'Exporter must export shipping item meta' );
+		$this->assertTrue( strpos( $exp_code, "'post_date_gmt'" ) !== false, 'Exporter must export coupon post_date_gmt' );
+		$this->assertTrue( strpos( $imp_code, "array( 'total' => array( 1 => (float) \$sh['total_tax'] ) )" ) !== false, 'Importer shipping fallback tax must use rate ID 1' );
+		$this->assertTrue( strpos( $imp_code, 'new WC_Order()' ) !== false, 'Importer must use single-save new WC_Order() when available' );
+		$this->assertTrue( strpos( $imp_code, 'wc_update_coupon_usage_counts' ) !== false, 'Importer must detach wc_update_coupon_usage_counts during order import' );
+		$this->assertTrue( strpos( $imp_code, 'woocommerce_can_restore_order_stock' ) !== false, 'Importer must suppress woocommerce_can_restore_order_stock' );
+		$this->assertTrue( strpos( $sync_code, "array( 'total' => array( 1 => (float) \$si['total_tax'] ) )" ) !== false, 'SM_Sync_Engine shipping fallback tax must use rate ID 1' );
+		$this->assertTrue( strpos( $sync_code, 'new WC_Order()' ) !== false, 'SM_Sync_Engine must use single-save new WC_Order() when available' );
+	}
+
+	public function test_audit_25_importer_orphan_comments_merge_parent_and_front_page_guard() {
+		SM_Mock_State::reset( 'https://newshop.example.com' );
+		$imp = new SM_Importer();
+		$skipped_c = 0;
+		$created_c = $imp->import_post_comments( array(
+			array( 'old_id' => 50, 'post_old_id' => 99999, 'comment_author' => 'Ghost', 'comment_author_email' => 'g@example.com', 'comment_content' => 'Orphan' ),
+		), false, $skipped_c );
+		$this->assertEquals( 0, $created_c, 'Orphaned comment must not be created' );
+		$this->assertEquals( 0, $skipped_c, 'Orphaned comment must NOT increment skipped count (would falsely pass audit)' );
+
+		$skipped_r = 0;
+		$created_r = $imp->import_reviews( array(
+			array( 'old_id' => 51, 'product_old_id' => 99998, 'product_sku' => 'MISSING', 'user_old_id' => 0, 'comment_author' => 'Ghost', 'comment_author_email' => 'g@example.com', 'comment_content' => 'Orphan rev' ),
+		), false, $skipped_r );
+		$this->assertEquals( 0, $created_r, 'Orphaned review must not be created' );
+		$this->assertEquals( 0, $skipped_r, 'Orphaned review must NOT increment skipped count' );
+
+		$sorted = SM_Importer::sort_pages_hierarchically( array(
+			array( 'old_id' => 30, 'post_parent' => 20 ),
+			array( 'old_id' => 20, 'post_parent' => 10 ),
+			array( 'old_id' => 10, 'post_parent' => 0 ),
+		) );
+		$this->assertEquals( array( 10, 20, 30 ), array_column( $sorted, 'old_id' ), 'sort_pages_hierarchically must sort root -> child -> grandchild' );
+
+		SM_Mock_State::$options['show_on_front'] = 'posts';
+		SM_Mock_State::$options['page_on_front'] = 0;
+		SM_Mock_State::$options['page_for_posts'] = 0;
+		$imp->import_site_settings( array( 'options' => array( 'show_on_front' => 'page' ) ), false );
+		$this->assertEquals( 'posts', get_option( 'show_on_front' ), 'import_site_settings must not set show_on_front=page when front/posts page IDs are 0' );
+
+		$imp_code = file_get_contents( dirname( __DIR__ ) . '/includes/class-sm-importer.php' );
+		$this->assertTrue( strpos( $imp_code, "if ( ! empty( \$page['post_parent'] ) && ( ! \$is_update || 'update' === \$this->conflict_policy ) )" ) !== false, 'merge_meta must preserve existing page post_parent' );
+	}
+
+	public function test_audit_26_nav_menu_merge_dedup_and_rollback_split_storage() {
+		SM_Mock_State::reset( 'https://newshop.example.com' );
+		$menu_id = wp_create_nav_menu( 'Main Menu' );
+		wp_update_nav_menu_item( $menu_id, 0, array(
+			'menu-item-title'     => 'About',
+			'menu-item-type'      => 'post_type',
+			'menu-item-object'    => 'page',
+			'menu-item-object-id' => 501,
+			'menu-item-url'       => 'https://newshop.example.com/about/',
+		) );
+		set_theme_mod( 'nav_menu_locations', array( 'primary' => $menu_id ) );
+		$other_menu_id = wp_create_nav_menu( 'Alt Menu' );
+
+		$mapper = new SM_ID_Mapper();
+		$mapper->set( 'page', 50, 501 );
+		$imp = new SM_Importer( null, $mapper );
+		$imp->set_conflict_policy( 'merge_meta' );
+		$imp->import_nav_menus( array(
+			'menus'     => array(
+				array(
+					'old_id' => 10,
+					'name'   => 'Main Menu',
+					'items'  => array(
+						array( 'old_id' => 101, 'type' => 'post_type', 'object' => 'page', 'object_id' => 50, 'title' => 'About', 'url' => 'https://oldshop.example.com/about' ),
+					),
+				),
+				array( 'old_id' => 20, 'name' => 'Alt Menu', 'items' => array() ),
+			),
+			'locations' => array( 'primary' => 20 ),
+		), null, false, false );
+		$this->assertEquals( 1, count( wp_get_nav_menu_items( $menu_id ) ), 'merge_meta must not duplicate matching post_type nav menu item' );
+		$locs = get_nav_menu_locations();
+		$this->assertEquals( $menu_id, $locs['primary'], 'merge_meta must not overwrite already-assigned theme nav_menu_locations' );
+
+		// Rollback split storage + backward compat + eviction cleanup
+		for ( $i = 1; $i <= 16; $i++ ) {
+			$j = SM_Rollback::empty_journal( 'jtest_' . $i, 'https://old.example.com' );
+			$j['entities']['posts'][] = 2000 + $i;
+			$this->assertTrue( SM_Rollback::save_journal( $j ), 'save_journal must succeed for ' . $i );
+		}
+		$idx = get_option( SM_Rollback::OPTION_JOURNALS, array() );
+		$this->assertEquals( 15, count( $idx ), 'OPTION_JOURNALS index must stay capped at MAX_JOURNALS=15' );
+		$this->assertFalse( array_key_exists( SM_Rollback::OPTION_JOURNAL_PREFIX . 'jtest_1', SM_Mock_State::$options ), 'Evicted journal split option must be deleted' );
+		$this->assertTrue( array_key_exists( SM_Rollback::OPTION_JOURNAL_PREFIX . 'jtest_16', SM_Mock_State::$options ), 'Latest journal entities must live in split option' );
+		$this->assertFalse( isset( $idx['jtest_16']['entities'] ), 'OPTION_JOURNALS index must not embed heavy entities array' );
+		$loaded_16 = SM_Rollback::get_journal( 'jtest_16' );
+		$this->assertEquals( array( 2016 ), $loaded_16['entities']['posts'], 'get_journal must hydrate entities from split option' );
+
+		// Backward compat: inline OPTION_JOURNALS entry
+		$idx['legacy_inline'] = array(
+			'journal_id'  => 'legacy_inline',
+			'created_at'  => '2026-01-01',
+			'source_site' => 'https://old.example.com',
+			'rolled_back' => false,
+			'entities'    => array( 'posts' => array( 9001 ) ),
+		);
+		update_option( SM_Rollback::OPTION_JOURNALS, $idx );
+		$leg = SM_Rollback::get_journal( 'legacy_inline' );
+		$this->assertEquals( array( 9001 ), $leg['entities']['posts'], 'get_journal must remain backward compatible with inline entities' );
+		$this->assertTrue( $other_menu_id > 0, 'Alt menu sanity check' );
+	}
+
+	public function test_audit_27_logger_unpersisted_buffer_no_drop_or_duplicate() {
+		$tmp_log = sys_get_temp_dir() . '/sm_test_logger_' . getmypid() . '.log';
+		@unlink( $tmp_log );
+		file_put_contents( $tmp_log, json_encode( array( 'timestamp' => '2026-01-01 00:00:00 UTC', 'level' => 'INFO', 'message' => 'persisted-1', 'context' => array() ) ) . "\n" );
+		$logger = new SM_Logger();
+		$logger->info( 'pre-file-mem-1' );
+		$logger->set_log_file( $tmp_log );
+		$logger->info( 'persisted-2' );
+		$logger->load_log_file( $tmp_log );
+		$logger->load_log_file( $tmp_log );
+		@unlink( $tmp_log );
+		$msgs = array_column( $logger->get_entries(), 'message' );
+		$this->assertEquals( array( 'persisted-1', 'persisted-2', 'pre-file-mem-1' ), $msgs, 'load_log_file must preserve unpersisted pre-file entry and never duplicate persisted entries' );
+	}
+
+	public function test_audit_28_scheduler_token_lock_cache_invalidation_and_failed_dir_retention() {
+		SM_Mock_State::reset( 'https://shop.example.com' );
+		$stale_ts = time() - 7200;
+		update_option( 'sm_sched_export_lock', $stale_ts . ':oldtoken' );
+		$ref = new ReflectionMethod( 'SM_Scheduler', 'acquire_sched_lock' );
+		$ref->setAccessible( true );
+		$tok = $ref->invoke( null );
+		$this->assertTrue( is_string( $tok ) && '' !== $tok, 'Stale scheduler lock must be recoverable and return string token' );
+		$del_keys = array_column( SM_Mock_State::$cache_deletes, 'key' );
+		$this->assertTrue( in_array( 'sm_sched_export_lock', $del_keys, true ), 'Stale lock SQL delete must invalidate option object cache' );
+		$this->assertTrue( in_array( 'notoptions', $del_keys, true ), 'Stale lock SQL delete must invalidate notoptions cache' );
+
+		$rel = new ReflectionMethod( 'SM_Scheduler', 'release_sched_lock' );
+		$rel->setAccessible( true );
+		$rel->invoke( null, 'wrong:token' );
+		$this->assertEquals( $tok, get_option( 'sm_sched_export_lock' ), 'Mismatched lock token must NOT release active lock' );
+		$rel->invoke( null, $tok );
+		$this->assertFalse( get_option( 'sm_sched_export_lock', false ), 'Matching lock token must release lock' );
+
+		// Failed empty scheduled dirs must not evict valid ZIP backups
+		$root = rtrim( SM_Security::normalize_path( SM_Mock_State::$upload_basedir ), '/' ) . '/site-mover-tmp';
+		SM_Security::cleanup_directory( $root );
+		$good_dir = $root . '/export_20260101_000001_good';
+		$fail_dir = $root . '/export_20260102_000001_fail';
+		wp_mkdir_p( $good_dir );
+		wp_mkdir_p( $fail_dir );
+		file_put_contents( $good_dir . '/.sm-scheduled', '1' );
+		file_put_contents( $good_dir . '/site-mover-export-scheduled-20260101.zip', 'zipdata' );
+		file_put_contents( $fail_dir . '/.sm-scheduled', '1' );
+		touch( $good_dir, time() - 500 );
+		touch( $fail_dir, time() - 10 );
+		$pruned = SM_Scheduler::prune_scheduled_archives( 1 );
+		$this->assertEquals( 0, $pruned, 'Empty failed scheduled directory must not cause eviction of valid backup' );
+		$this->assertTrue( file_exists( $good_dir . '/site-mover-export-scheduled-20260101.zip' ), 'Valid backup ZIP must remain intact' );
+	}
+
+	public function test_audit_29_sync_nested_page_no_top_level_overwrite_and_coupon_trash_guard() {
+		SM_Mock_State::reset( 'https://newshop.example.com' );
+		SM_Mock_State::$posts[400] = (object) array(
+			'ID'          => 400,
+			'post_type'   => 'page',
+			'post_name'   => 'contact',
+			'post_status' => 'publish',
+			'post_parent' => 0,
+			'post_title'  => 'Root Contact',
+		);
+		$sync  = new SM_Sync_Engine();
+		$rf    = new ReflectionMethod( 'SM_Sync_Engine', 'find_local_post_by_sync_key' );
+		$rf->setAccessible( true );
+		$found = $rf->invoke( $sync, 'page', 9999, '', 'contact', 'en/contact' );
+		$this->assertEquals( 0, $found, 'Nested page path en/contact must NOT fall back to top-level /contact' );
+
+		SM_Mock_State::$posts[505] = (object) array(
+			'ID'            => 505,
+			'post_type'     => 'shop_coupon',
+			'post_title'    => 'TRASHED50',
+			'post_excerpt'  => 'Old',
+			'post_status'   => 'trash',
+			'post_date'     => '2026-01-01 00:00:00',
+			'post_date_gmt' => '2026-01-01 00:00:00',
+		);
+		$bm = new ReflectionMethod( 'SM_Sync_Engine', 'build_entity_payload' );
+		$bm->setAccessible( true );
+		$cp_payload = $bm->invoke( $sync, 'coupon', 505, 'upsert', SM_Sync_Engine::get_settings(), array() );
+		$this->assertEquals( array(), $cp_payload, 'build_entity_payload must reject trashed coupon so it is never resurrected as publish' );
+	}
+
+	public function test_audit_30_sync_retry_alert_once_and_target_scoped_failed_queue() {
+		SM_Mock_State::reset( 'https://source.example.com' );
+		SM_Sync_Engine::clear_failed_queue();
+		update_option( SM_Sync_Engine::OPTION_SETTINGS, array(
+			'mode'          => 'source',
+			'remote_url'    => 'https://target-a.example.com',
+			'shared_secret' => str_repeat( 'a', 32 ),
+		) );
+		SM_Sync_Engine::add_to_failed_queue( 'product', 42, 'upsert', 'Err A', array( 'target_url' => 'https://target-a.example.com', 'suppress_alert' => true ) );
+		SM_Sync_Engine::add_to_failed_queue( 'product', 42, 'upsert', 'Err B', array( 'target_url' => 'https://target-b.example.com', 'suppress_alert' => true ) );
+		$q = SM_Sync_Engine::get_failed_queue();
+		$this->assertEquals( 2, count( $q ), 'Failed queue must isolate entries by target URL without key collision' );
+
+		// Mark target-a item at max retries and ensure cron alerts ONLY ONCE
+		$key_a = substr( md5( 'https://target-a.example.com' ), 0, 8 ) . ':product:42';
+		$q[ $key_a ]['retries'] = 3;
+		$q[ $key_a ]['max_retries_alerted'] = false;
+		update_option( SM_Sync_Engine::OPTION_FAILED, $q );
+
+		$sync = new SM_Sync_Engine();
+		$r1   = $sync->retry_failed_queue( true, 3 );
+		$r2   = $sync->retry_failed_queue( true, 3 );
+		$this->assertEquals( 1, $r1['permanent_failures'], 'First cron pass hitting max_retries must report permanent_failures=1' );
+		$this->assertEquals( 0, $r2['permanent_failures'], 'Subsequent cron pass must NOT re-alert for already alerted item' );
+
+		// Active retry lock must block manual retry too
+		update_option( 'sm_sync_retry_lock', time() . ':busy_tok' );
+		$r_locked = $sync->retry_failed_queue( false, 3 );
+		$this->assertEquals( 0, $r_locked['retried'], 'Manual retry must respect active sm_sync_retry_lock' );
+		$this->assertEquals( time() . ':busy_tok', get_option( 'sm_sync_retry_lock' ), 'Blocked retry call must not delete lock owned by another worker' );
+	}
+
+	public function test_audit_31_cpt_schema_builtin_taxonomies_merge_and_redirects_utf8() {
+		SM_Mock_State::reset( 'https://shop.example.com' );
+		$imp = new SM_Importer();
+		$imp->persist_imported_cpt_schema( array(
+			array( 'slug' => 'post', 'label' => 'Posts', 'taxonomies' => array( array( 'slug' => 'topic', 'label' => 'Topic', 'hierarchical' => true ) ) ),
+		) );
+		$imp->persist_imported_cpt_schema( array(
+			array( 'slug' => 'post', 'label' => 'Posts', 'taxonomies' => array( array( 'slug' => 'region', 'label' => 'Region', 'hierarchical' => false ) ) ),
+		) );
+		$schema = get_option( 'sm_imported_cpt_schema', array() );
+		$tx_slugs = isset( $schema['post']['taxonomies'] ) ? array_column( $schema['post']['taxonomies'], 'slug' ) : array();
+		$this->assertTrue( in_array( 'topic', $tx_slugs, true ) && in_array( 'region', $tx_slugs, true ), 'persist_imported_cpt_schema must allow built-in post types and merge taxonomies without wiping siblings' );
+
+		$red = new SM_Redirects();
+		$red->record( '/old-fa', '/محصول-جدید/', 'post', 301 );
+		$red->record( '/old-en', '/new-en/', 'post', 301 );
+		$ht = $red->export_htaccess();
+		$ng = $red->export_nginx();
+		$enc = rawurlencode( 'محصول-جدید' );
+		$this->assertTrue( strpos( $ht, '/' . $enc . '/' ) !== false, 'htaccess target must percent-encode non-ASCII bytes per RFC 9110' );
+		$this->assertTrue( strpos( $ng, '/' . $enc . '/' ) !== false, 'nginx target must percent-encode non-ASCII bytes per RFC 9110' );
+		$this->assertTrue( strpos( $ht, '"/new-en/"' ) !== false && strpos( $ng, '/new-en/' ) !== false, 'ASCII redirect targets must remain unchanged' );
+	}
+
+	public function test_audit_32_admin_js_profile_custom_meta_and_diff_truncation_ui() {
+		$js = file_get_contents( dirname( __DIR__ ) . '/assets/js/admin.js' );
+		$this->assertTrue( strpos( $js, 'pendingProfileMetaConfig' ) !== false, 'admin.js must queue pendingProfileMetaConfig when custom meta scan runs asynchronously' );
+		$this->assertTrue( strpos( $js, 'function applyCustomMetaSelections(' ) !== false, 'admin.js must define applyCustomMetaSelections()' );
+		$this->assertTrue( strpos( $js, 'custom_cpt_meta' ) !== false, 'applyCustomMetaSelections must restore custom_cpt_meta checkboxes' );
+		$this->assertTrue( strpos( $js, 'truncated_sections' ) !== false, 'Live Diff UI must inspect summary.truncated_sections' );
+		$this->assertTrue( strpos( $js, 'sec.truncated' ) !== false, 'Live Diff accordion must warn on truncated sections' );
+		$this->assertTrue( strpos( $js, 'validateWizardStep(4)' ) !== false, 'exportForm submit must re-run validateWizardStep(4)' );
+		$this->assertFalse( strpos( $js, '+ err.message +' ) !== false, 'admin.js must never contain literal + err.message +' );
+	}
 }
+
 
 
 

@@ -3,7 +3,7 @@
  * Plugin Name:       Site Mover
  * Plugin URI:        https://github.com/diswebir/site-mover
  * Description:       Enterprise-grade clean migration, rebuild, and real-time HMAC sync toolkit for WordPress & WooCommerce with AES-256-GCM encryption, PII anonymizer, conflict resolution, nav menus, site settings, 301 redirect exporter, 1-click safe rollback, scheduled backups, multi-target sync, orphan detection, and WP-CLI.
- * Version:           7.0.0
+ * Version:           7.0.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Disweb
@@ -21,7 +21,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'SM_VERSION', '7.0.0' );
+define( 'SM_VERSION', '7.0.1' );
 define( 'SM_PLUGIN_FILE', __FILE__ );
 define( 'SM_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SM_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -52,12 +52,12 @@ add_action( 'init', function () {
 	}
 	foreach ( $schema as $cpt ) {
 		$slug = isset( $cpt['slug'] ) ? sanitize_key( (string) $cpt['slug'] ) : '';
-		if ( '' === $slug || ! SM_Meta_Scanner::is_allowed_cpt( $slug ) ) {
+		if ( '' === $slug ) {
 			continue;
 		}
-		if ( ! post_type_exists( $slug ) ) {
+		if ( SM_Meta_Scanner::is_allowed_cpt( $slug ) && ! post_type_exists( $slug ) ) {
 			register_post_type( $slug, array(
-				'label'        => ! empty( $cpt['label'] ) ? (string) $cpt['label'] : $slug,
+				'label'        => ! empty( $cpt['label'] ) ? sanitize_text_field( wp_strip_all_tags( (string) $cpt['label'] ) ) : $slug,
 				'public'       => true,
 				'show_ui'      => true,
 				'show_in_menu' => true,
@@ -66,15 +66,17 @@ add_action( 'init', function () {
 				'hierarchical' => ! empty( $cpt['hierarchical'] ),
 				'supports'     => array( 'title', 'editor', 'thumbnail', 'excerpt', 'custom-fields', 'page-attributes' ),
 			) );
+		} elseif ( ! SM_Meta_Scanner::is_allowed_cpt( $slug ) && ! post_type_exists( $slug ) ) {
+			continue;
 		}
 		foreach ( (array) ( isset( $cpt['taxonomies'] ) ? $cpt['taxonomies'] : array() ) as $tx ) {
 			$tx_slug = isset( $tx['slug'] ) ? sanitize_key( (string) $tx['slug'] ) : '';
-			if ( '' === $tx_slug ) {
+			if ( '' === $tx_slug || in_array( $tx_slug, SM_Meta_Scanner::EXCLUDED_CPT_TAXONOMIES, true ) ) {
 				continue;
 			}
 			if ( ! taxonomy_exists( $tx_slug ) ) {
 				register_taxonomy( $tx_slug, $slug, array(
-					'label'             => ! empty( $tx['label'] ) ? (string) $tx['label'] : $tx_slug,
+					'label'             => ! empty( $tx['label'] ) ? sanitize_text_field( wp_strip_all_tags( (string) $tx['label'] ) ) : $tx_slug,
 					'public'            => true,
 					'show_ui'           => true,
 					'show_admin_column' => true,

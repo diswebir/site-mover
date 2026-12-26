@@ -154,7 +154,9 @@ class SM_Sync_Diff {
 		);
 	}
 
-	private static function collect_taxonomy_inventory( $taxonomy, $fields, $limit ) {
+	private static function collect_taxonomy_inventory( $taxonomy, $fields, $limit, &$truncated = false, &$total_count = 0 ) {
+		$truncated   = false;
+		$total_count = 0;
 		if ( ! function_exists( 'get_terms' ) || ! function_exists( 'taxonomy_exists' ) ) {
 			return array();
 		}
@@ -164,15 +166,31 @@ class SM_Sync_Diff {
 		$terms = get_terms( array(
 			'taxonomy'   => $taxonomy,
 			'hide_empty' => false,
-			'number'     => $limit,
+			'number'     => $limit + 1,
 			'orderby'    => 'parent',
 			'order'      => 'ASC',
 		) );
 		if ( is_wp_error( $terms ) || empty( $terms ) ) {
 			return array();
 		}
+		$terms = array_values( (array) $terms );
+		if ( count( $terms ) > $limit ) {
+			$truncated = true;
+			$terms     = array_slice( $terms, 0, $limit );
+		}
+		$total_count = count( $terms );
+		if ( $truncated && function_exists( 'wp_count_terms' ) ) {
+			$cnt = wp_count_terms( array( 'taxonomy' => $taxonomy, 'hide_empty' => false ) );
+			if ( ! is_wp_error( $cnt ) && is_numeric( $cnt ) ) {
+				$total_count = max( $total_count, (int) $cnt );
+			} else {
+				$total_count = $limit + 1;
+			}
+		} elseif ( $truncated ) {
+			$total_count = $limit + 1;
+		}
 		$items = array();
-		foreach ( (array) $terms as $t ) {
+		foreach ( $terms as $t ) {
 			if ( ! is_object( $t ) || empty( $t->term_id ) ) {
 				continue;
 			}
@@ -326,7 +344,7 @@ class SM_Sync_Diff {
 					'post_type'        => 'product_variation',
 					'post_parent'      => $post->ID,
 					'post_status'      => array( 'publish', 'private' ),
-					'posts_per_page'   => 100,
+					'posts_per_page'   => -1,
 					'orderby'          => 'menu_order',
 					'order'            => 'ASC',
 					'fields'           => 'ids',
@@ -336,11 +354,32 @@ class SM_Sync_Diff {
 				if ( ! empty( $vars ) ) {
 					$vparts = array();
 					foreach ( $vars as $vid ) {
+						$vstatus = function_exists( 'get_post_status' ) ? (string) get_post_status( $vid ) : '';
+						$vmeta   = get_post_meta( $vid );
+						$vattrs  = array();
+						if ( is_array( $vmeta ) ) {
+							foreach ( $vmeta as $vmk => $vmv ) {
+								if ( 0 === strpos( (string) $vmk, 'attribute_' ) ) {
+									$vattrs[ (string) $vmk ] = self::scalar_str( $vmv );
+								}
+							}
+							ksort( $vattrs );
+						}
+						$vattr_str = '';
+						if ( ! empty( $vattrs ) ) {
+							$ap = array();
+							foreach ( $vattrs as $ak => $av ) {
+								$ap[] = $ak . '=' . $av;
+							}
+							$vattr_str = implode( '&', $ap );
+						}
 						$vparts[] = trim( self::scalar_str( get_post_meta( $vid, '_sku', true ) ) ) . ':'
 							. self::normalize_numeric_str( get_post_meta( $vid, '_regular_price', true ) ) . ':'
 							. self::normalize_numeric_str( get_post_meta( $vid, '_sale_price', true ) ) . ':'
 							. self::normalize_numeric_str( get_post_meta( $vid, '_stock', true ) ) . ':'
-							. self::scalar_str( get_post_meta( $vid, '_stock_status', true ) );
+							. self::scalar_str( get_post_meta( $vid, '_stock_status', true ) ) . ':'
+							. $vstatus . ':'
+							. $vattr_str;
 					}
 					sort( $vparts );
 					$var_sig = md5( implode( '|', $vparts ) );
@@ -423,6 +462,22 @@ class SM_Sync_Diff {
 					}
 				}
 			}
+			$sort_recursive = function ( $arr ) use ( &$sort_recursive ) {
+				if ( ! is_array( $arr ) ) {
+					return $arr;
+				}
+				$is_list = ( array_keys( $arr ) === range( 0, count( $arr ) - 1 ) );
+				foreach ( $arr as $k => $v ) {
+					$arr[ $k ] = $sort_recursive( $v );
+				}
+				if ( ! $is_list ) {
+					ksort( $arr );
+				}
+				return $arr;
+			};
+			foreach ( $cm_clean as $cmk => $cmv ) {
+				$cm_clean[ $cmk ] = $sort_recursive( SM_Security::safe_unserialize( $cmv ) );
+			}
 			ksort( $cm_clean );
 			$bucket['cm'] = substr( md5( self::normalize_text_for_hash( (string) SM_Security::safe_json_encode( $cm_clean ) ) ), 0, 12 );
 		}
@@ -487,31 +542,46 @@ class SM_Sync_Diff {
 
 		// 1. Products
 		if ( $is_ent_on( 'products' ) ) {
+			$tr  = false;
+			$tot = 0;
+			$it  = self::collect_post_inventory( 'product', $statuses, $fields, $limit, $tr, $tot );
 			$sections['product'] = array(
-				'id'     => 'product',
-				'entity' => 'product',
-				'title'  => 'محصولات ووکامرس (Products)',
-				'items'  => self::collect_post_inventory( 'product', $statuses, $fields, $limit ),
+				'id'          => 'product',
+				'entity'      => 'product',
+				'title'       => 'محصولات ووکامرس (Products)',
+				'items'       => $it,
+				'truncated'   => $tr,
+				'total_count' => $tot,
 			);
 		}
 
 		// 2. Posts
 		if ( $is_ent_on( 'posts' ) ) {
+			$tr  = false;
+			$tot = 0;
+			$it  = self::collect_post_inventory( 'post', $statuses, $fields, $limit, $tr, $tot );
 			$sections['post'] = array(
-				'id'     => 'post',
-				'entity' => 'post',
-				'title'  => 'مقالات و نوشته‌ها (Posts)',
-				'items'  => self::collect_post_inventory( 'post', $statuses, $fields, $limit ),
+				'id'          => 'post',
+				'entity'      => 'post',
+				'title'       => 'مقالات و نوشته‌ها (Posts)',
+				'items'       => $it,
+				'truncated'   => $tr,
+				'total_count' => $tot,
 			);
 		}
 
 		// 3. Pages
 		if ( $is_ent_on( 'pages' ) ) {
+			$tr  = false;
+			$tot = 0;
+			$it  = self::collect_post_inventory( 'page', $statuses, $fields, $limit, $tr, $tot );
 			$sections['page'] = array(
-				'id'     => 'page',
-				'entity' => 'page',
-				'title'  => 'برگه‌ها (Pages)',
-				'items'  => self::collect_post_inventory( 'page', $statuses, $fields, $limit ),
+				'id'          => 'page',
+				'entity'      => 'page',
+				'title'       => 'برگه‌ها (Pages)',
+				'items'       => $it,
+				'truncated'   => $tr,
+				'total_count' => $tot,
 			);
 		}
 
@@ -525,23 +595,33 @@ class SM_Sync_Diff {
 					continue;
 				}
 				$discovered_map[ $slug ] = true;
+				$tr  = false;
+				$tot = 0;
+				$it  = self::collect_post_inventory( $slug, $statuses, $fields, $limit, $tr, $tot );
 				$sections[ 'cpt_' . $slug ] = array(
-					'id'       => 'cpt_' . $slug,
-					'entity'   => 'cpt',
-					'cpt_slug' => $slug,
-					'title'    => sprintf( 'پست‌تایپ سفارشی: %s (%s)', $cpt['label'], $slug ),
-					'items'    => self::collect_post_inventory( $slug, $statuses, $fields, $limit ),
+					'id'          => 'cpt_' . $slug,
+					'entity'      => 'cpt',
+					'cpt_slug'    => $slug,
+					'title'       => sprintf( 'پست‌تایپ سفارشی: %s (%s)', $cpt['label'], $slug ),
+					'items'       => $it,
+					'truncated'   => $tr,
+					'total_count' => $tot,
 				);
 			}
 			// Also scan explicitly requested CPT slugs even if CPT plugin is inactive on Destination
 			foreach ( $allowed_cpts as $req_slug ) {
 				if ( ! isset( $discovered_map[ $req_slug ] ) && SM_Meta_Scanner::is_allowed_cpt( $req_slug ) ) {
+					$tr  = false;
+					$tot = 0;
+					$it  = self::collect_post_inventory( $req_slug, $statuses, $fields, $limit, $tr, $tot );
 					$sections[ 'cpt_' . $req_slug ] = array(
-						'id'       => 'cpt_' . $req_slug,
-						'entity'   => 'cpt',
-						'cpt_slug' => $req_slug,
-						'title'    => sprintf( 'پست‌تایپ سفارشی: %s (%s)', $req_slug, $req_slug ),
-						'items'    => self::collect_post_inventory( $req_slug, $statuses, $fields, $limit ),
+						'id'          => 'cpt_' . $req_slug,
+						'entity'      => 'cpt',
+						'cpt_slug'    => $req_slug,
+						'title'       => sprintf( 'پست‌تایپ سفارشی: %s (%s)', $req_slug, $req_slug ),
+						'items'       => $it,
+						'truncated'   => $tr,
+						'total_count' => $tot,
 					);
 				}
 			}
@@ -554,14 +634,22 @@ class SM_Sync_Diff {
 				false
 			);
 			$user_items = array();
+			$u_trunc    = false;
+			$u_total    = 0;
 			if ( function_exists( 'get_users' ) ) {
 				$users = get_users( array(
 					'role__in' => $safe_roles,
-					'number'   => $limit,
+					'number'   => $limit + 1,
 					'orderby'  => 'ID',
 					'order'    => 'DESC',
 				) );
-				foreach ( (array) $users as $u ) {
+				$users = array_values( (array) $users );
+				if ( count( $users ) > $limit ) {
+					$u_trunc = true;
+					$users   = array_slice( $users, 0, $limit );
+				}
+				$u_total = $u_trunc ? ( $limit + 1 ) : count( $users );
+				foreach ( $users as $u ) {
 					if ( ! SM_Security::is_user_eligible_for_migration( $u, $safe_roles ) ) {
 						continue;
 					}
@@ -591,19 +679,24 @@ class SM_Sync_Diff {
 				}
 			}
 			$sections['user'] = array(
-				'id'     => 'user',
-				'entity' => 'user',
-				'title'  => 'کاربران و مشتریان (Customers)',
-				'items'  => $user_items,
+				'id'          => 'user',
+				'entity'      => 'user',
+				'title'       => 'کاربران و مشتریان (Customers)',
+				'items'       => $user_items,
+				'truncated'   => $u_trunc,
+				'total_count' => $u_total,
 			);
 		}
 
 		// 6. WooCommerce Orders (HPOS & Legacy compatible)
 		if ( $is_ent_on( 'orders' ) ) {
 			$order_items = array();
+			$o_limit     = min( 500, $limit );
+			$o_trunc     = false;
+			$o_total     = 0;
 			if ( function_exists( 'wc_get_orders' ) ) {
 				$oq = array(
-					'limit'   => min( 500, $limit ),
+					'limit'   => $o_limit + 1,
 					'orderby' => 'ID',
 					'order'   => 'DESC',
 					'type'    => 'shop_order',
@@ -616,7 +709,13 @@ class SM_Sync_Diff {
 				} catch ( Throwable $e ) {
 					$orders_list = array();
 				}
-				foreach ( (array) $orders_list as $ord ) {
+				$orders_list = array_values( (array) $orders_list );
+				if ( count( $orders_list ) > $o_limit ) {
+					$o_trunc     = true;
+					$orders_list = array_slice( $orders_list, 0, $o_limit );
+				}
+				$o_total = $o_trunc ? ( $o_limit + 1 ) : count( $orders_list );
+				foreach ( $orders_list as $ord ) {
 					if ( ! is_object( $ord ) || ! method_exists( $ord, 'get_id' ) ) {
 						continue;
 					}
@@ -649,10 +748,12 @@ class SM_Sync_Diff {
 				}
 			}
 			$sections['order'] = array(
-				'id'     => 'order',
-				'entity' => 'order',
-				'title'  => 'سفارش‌ها و فروش (WooCommerce Orders)',
-				'items'  => $order_items,
+				'id'          => 'order',
+				'entity'      => 'order',
+				'title'       => 'سفارش‌ها و فروش (WooCommerce Orders)',
+				'items'       => $order_items,
+				'truncated'   => $o_trunc,
+				'total_count' => $o_total,
 			);
 		}
 
@@ -663,27 +764,36 @@ class SM_Sync_Diff {
 			foreach ( self::discover_syncable_taxonomies() as $tx ) {
 				$tx_slug = $tx['slug'];
 				$seen_taxes[ $tx_slug ] = true;
-				$titems = self::collect_taxonomy_inventory( $tx_slug, $fields, $limit );
+				$tr     = false;
+				$tot    = 0;
+				$titems = self::collect_taxonomy_inventory( $tx_slug, $fields, $limit, $tr, $tot );
 				// Skip empty attribute taxonomies unless explicitly requested
 				if ( empty( $titems ) && empty( $req_taxes ) && strpos( $tx_slug, 'pa_' ) === 0 ) {
 					continue;
 				}
 				$sections[ 'tax_' . $tx_slug ] = array(
-					'id'       => 'tax_' . $tx_slug,
-					'entity'   => 'term',
-					'taxonomy' => $tx_slug,
-					'title'    => sprintf( 'تاکسونومی: %s (%s)', $tx['label'], $tx_slug ),
-					'items'    => $titems,
+					'id'          => 'tax_' . $tx_slug,
+					'entity'      => 'term',
+					'taxonomy'    => $tx_slug,
+					'title'       => sprintf( 'تاکسونومی: %s (%s)', $tx['label'], $tx_slug ),
+					'items'       => $titems,
+					'truncated'   => $tr,
+					'total_count' => $tot,
 				);
 			}
 			foreach ( $req_taxes as $rtx ) {
 				if ( ! isset( $seen_taxes[ $rtx ] ) && ! in_array( $rtx, self::EXCLUDED_SYNC_TAXONOMIES, true ) ) {
+					$tr     = false;
+					$tot    = 0;
+					$titems = self::collect_taxonomy_inventory( $rtx, $fields, $limit, $tr, $tot );
 					$sections[ 'tax_' . $rtx ] = array(
-						'id'       => 'tax_' . $rtx,
-						'entity'   => 'term',
-						'taxonomy' => $rtx,
-						'title'    => sprintf( 'تاکسونومی: %s (%s)', $rtx, $rtx ),
-						'items'    => self::collect_taxonomy_inventory( $rtx, $fields, $limit ),
+						'id'          => 'tax_' . $rtx,
+						'entity'      => 'term',
+						'taxonomy'    => $rtx,
+						'title'       => sprintf( 'تاکسونومی: %s (%s)', $rtx, $rtx ),
+						'items'       => $titems,
+						'truncated'   => $tr,
+						'total_count' => $tot,
 					);
 				}
 			}
@@ -691,42 +801,60 @@ class SM_Sync_Diff {
 
 		// 8. WooCommerce Coupons (opt-in entity)
 		if ( is_array( $enabled_entities ) && ! empty( $enabled_entities['coupons'] ) ) {
+			$tr  = false;
+			$tot = 0;
+			$it  = self::collect_coupon_inventory( $statuses, $limit, $tr, $tot );
 			$sections['coupon'] = array(
-				'id'     => 'coupon',
-				'entity' => 'coupon',
-				'title'  => 'کدهای تخفیف (Coupons)',
-				'items'  => self::collect_coupon_inventory( $statuses, $limit ),
+				'id'          => 'coupon',
+				'entity'      => 'coupon',
+				'title'       => 'کدهای تخفیف (Coupons)',
+				'items'       => $it,
+				'truncated'   => $tr,
+				'total_count' => $tot,
 			);
 		}
 
 		// 9. Product Reviews (opt-in entity)
 		if ( is_array( $enabled_entities ) && ! empty( $enabled_entities['reviews'] ) ) {
+			$tr  = false;
+			$tot = 0;
+			$it  = self::collect_review_inventory( $limit, $tr, $tot );
 			$sections['review'] = array(
-				'id'     => 'review',
-				'entity' => 'review',
-				'title'  => 'نظرات و امتیاز محصولات (Reviews)',
-				'items'  => self::collect_review_inventory( $limit ),
+				'id'          => 'review',
+				'entity'      => 'review',
+				'title'       => 'نظرات و امتیاز محصولات (Reviews)',
+				'items'       => $it,
+				'truncated'   => $tr,
+				'total_count' => $tot,
 			);
 		}
 
 		return $sections;
 	}
 
-	private static function collect_coupon_inventory( $statuses, $limit ) {
+	private static function collect_coupon_inventory( $statuses, $limit, &$truncated = false, &$total_count = 0 ) {
+		$truncated   = false;
+		$total_count = 0;
 		if ( ! function_exists( 'get_posts' ) ) {
 			return array();
 		}
 		$coupons = get_posts( array(
 			'post_type'        => 'shop_coupon',
 			'post_status'      => $statuses,
-			'posts_per_page'   => $limit,
+			'posts_per_page'   => $limit + 1,
 			'orderby'          => 'ID',
 			'order'            => 'DESC',
 			'no_found_rows'    => true,
 			'suppress_filters' => true,
 		) );
+		$coupons = array_values( (array) $coupons );
+		if ( count( $coupons ) > $limit ) {
+			$truncated = true;
+			$coupons   = array_slice( $coupons, 0, $limit );
+		}
+		$total_count = $truncated ? ( $limit + 1 ) : count( $coupons );
 		$items = array();
-		foreach ( (array) $coupons as $c ) {
+		foreach ( $coupons as $c ) {
 			if ( ! is_object( $c ) || empty( $c->ID ) ) {
 				continue;
 			}
@@ -758,7 +886,9 @@ class SM_Sync_Diff {
 		return $items;
 	}
 
-	private static function collect_review_inventory( $limit ) {
+	private static function collect_review_inventory( $limit, &$truncated = false, &$total_count = 0 ) {
+		$truncated   = false;
+		$total_count = 0;
 		if ( ! function_exists( 'get_comments' ) ) {
 			return array();
 		}
@@ -766,12 +896,18 @@ class SM_Sync_Diff {
 			'type'      => 'review',
 			'post_type' => 'product',
 			'status'    => 'all',
-			'number'    => $limit,
+			'number'    => $limit + 1,
 			'orderby'   => 'comment_ID',
 			'order'     => 'DESC',
 		) );
+		$comments = array_values( (array) $comments );
+		if ( count( $comments ) > $limit ) {
+			$truncated = true;
+			$comments  = array_slice( $comments, 0, $limit );
+		}
+		$total_count = $truncated ? ( $limit + 1 ) : count( $comments );
 		$items = array();
-		foreach ( (array) $comments as $cm ) {
+		foreach ( $comments as $cm ) {
 			if ( ! is_object( $cm ) || empty( $cm->comment_ID ) ) {
 				continue;
 			}
@@ -787,6 +923,10 @@ class SM_Sync_Diff {
 			$prod_key = '' !== $sku ? 'sku:' . strtolower( $sku ) : 'slug:' . $pslug;
 			$email    = strtolower( sanitize_email( (string) $cm->comment_author_email ) );
 			$rating   = function_exists( 'get_comment_meta' ) ? self::scalar_str( get_comment_meta( $cm->comment_ID, 'rating', true ) ) : '';
+			$src_rid  = function_exists( 'get_comment_meta' ) ? (int) self::scalar_str( get_comment_meta( $cm->comment_ID, '_sm_source_review_id', true ) ) : 0;
+			if ( $src_rid <= 0 && function_exists( 'get_comment_meta' ) ) {
+				$src_rid = (int) self::scalar_str( get_comment_meta( $cm->comment_ID, '_sm_source_comment_id', true ) );
+			}
 			$bkey     = 'review:' . $prod_key . '|' . $email . '|' . trim( (string) $cm->comment_date_gmt );
 			$bucket   = array(
 				'p'   => $prod_key,
@@ -799,7 +939,7 @@ class SM_Sync_Diff {
 			$fp = substr( hash( 'sha256', (string) SM_Security::safe_json_encode( $bucket ) ), 0, 16 );
 			$items[] = array(
 				'id'           => (int) $cm->comment_ID,
-				'source_id'    => function_exists( 'get_comment_meta' ) ? (int) self::scalar_str( get_comment_meta( $cm->comment_ID, '_sm_source_review_id', true ) ) : 0,
+				'source_id'    => $src_rid,
 				'title'        => (string) $cm->comment_author . ( '' !== $rating ? ' (' . $rating . '/5)' : '' ),
 				'business_key' => $bkey,
 				'status'       => ( '1' === (string) $cm->comment_approved ) ? 'approved' : (string) $cm->comment_approved,
@@ -810,22 +950,30 @@ class SM_Sync_Diff {
 		return $items;
 	}
 
-	private static function collect_post_inventory( $post_type, $statuses, $fields, $limit ) {
+	private static function collect_post_inventory( $post_type, $statuses, $fields, $limit, &$truncated = false, &$total_count = 0 ) {
+		$truncated   = false;
+		$total_count = 0;
 		if ( ! function_exists( 'get_posts' ) ) {
 			return array();
 		}
 		$posts = get_posts( array(
 			'post_type'        => $post_type,
 			'post_status'      => $statuses,
-			'posts_per_page'   => $limit,
+			'posts_per_page'   => $limit + 1,
 			'orderby'          => 'ID',
 			'order'            => 'DESC',
 			'no_found_rows'    => true,
 			'suppress_filters' => true,
 		) );
+		$posts = array_values( (array) $posts );
+		if ( count( $posts ) > $limit ) {
+			$truncated = true;
+			$posts     = array_slice( $posts, 0, $limit );
+		}
+		$total_count  = $truncated ? ( $limit + 1 ) : count( $posts );
 		$src_meta_key = ( 'product' === $post_type ) ? '_sm_source_product_id' : ( ( 'page' === $post_type ) ? '_sm_source_page_id' : '_sm_source_post_id' );
 		$items        = array();
-		foreach ( (array) $posts as $p ) {
+		foreach ( $posts as $p ) {
 			if ( ! is_object( $p ) || empty( $p->ID ) ) {
 				continue;
 			}
@@ -834,7 +982,8 @@ class SM_Sync_Diff {
 				$sku         = ( 'product' === $post_type ) ? trim( self::scalar_str( get_post_meta( $p->ID, '_sku', true ) ) ) : '';
 				$slug        = sanitize_title( urldecode( (string) $p->post_name ) );
 				$parent_slug = isset( $fp['parent_slug'] ) ? (string) $fp['parent_slug'] : '';
-				$path_key    = '' !== $parent_slug ? ( $parent_slug . '/' . $slug ) : $slug;
+				$path_key    = ( '' === $slug ) ? '' : ( '' !== $parent_slug ? ( $parent_slug . '/' . $slug ) : $slug );
+				$bkey        = '' !== $sku ? ( 'sku:' . strtolower( $sku ) ) : ( '' !== $path_key ? ( 'slug:' . $path_key ) : ( 'id:' . (int) $p->ID ) );
 				$items[]     = array(
 					'id'           => (int) $p->ID,
 					'source_id'    => (int) self::scalar_str( get_post_meta( $p->ID, $src_meta_key, true ) ),
@@ -844,7 +993,7 @@ class SM_Sync_Diff {
 					'parent_slug'  => $parent_slug,
 					'path_key'     => $path_key,
 					'sku'          => $sku,
-					'business_key' => '' !== $sku ? 'sku:' . strtolower( $sku ) : ( 'slug:' . $path_key ),
+					'business_key' => $bkey,
 					'status'       => $fp['status'],
 					'modified'     => (string) $p->post_modified,
 					'hash'         => $fp['hash'],
@@ -866,19 +1015,43 @@ class SM_Sync_Diff {
 	 * 'synced', 'outdated' (with human-readable Persian diff reason), 'missing', or 'orphan' (destination-only).
 	 */
 	public static function compare_inventories( $source_sections, $dest_sections ) {
+		$source_sections = is_array( $source_sections ) ? $source_sections : array();
+		$dest_sections   = is_array( $dest_sections ) ? $dest_sections : array();
+		$all_sec_ids     = array_values( array_unique( array_merge( array_keys( $source_sections ), array_keys( $dest_sections ) ) ) );
+
 		$report  = array();
 		$summary = array(
-			'total'    => 0,
-			'synced'   => 0,
-			'outdated' => 0,
-			'missing'  => 0,
-			'orphans'  => 0,
+			'total'              => 0,
+			'synced'             => 0,
+			'outdated'           => 0,
+			'missing'            => 0,
+			'orphans'            => 0,
+			'truncated_sections' => 0,
 		);
 
-		foreach ( (array) $source_sections as $sec_id => $src_sec ) {
-			$dest_items = ( isset( $dest_sections[ $sec_id ] ) && isset( $dest_sections[ $sec_id ]['items'] ) && is_array( $dest_sections[ $sec_id ]['items'] ) )
-				? $dest_sections[ $sec_id ]['items']
-				: array();
+		foreach ( $all_sec_ids as $sec_id ) {
+			$dest_sec = isset( $dest_sections[ $sec_id ] ) && is_array( $dest_sections[ $sec_id ] ) ? $dest_sections[ $sec_id ] : array();
+			if ( isset( $source_sections[ $sec_id ] ) && is_array( $source_sections[ $sec_id ] ) ) {
+				$src_sec = $source_sections[ $sec_id ];
+			} else {
+				$src_sec = array(
+					'id'          => $sec_id,
+					'entity'      => isset( $dest_sec['entity'] ) ? (string) $dest_sec['entity'] : '',
+					'cpt_slug'    => isset( $dest_sec['cpt_slug'] ) ? (string) $dest_sec['cpt_slug'] : '',
+					'taxonomy'    => isset( $dest_sec['taxonomy'] ) ? (string) $dest_sec['taxonomy'] : '',
+					'title'       => isset( $dest_sec['title'] ) ? (string) $dest_sec['title'] : (string) $sec_id,
+					'items'       => array(),
+					'truncated'   => false,
+					'total_count' => 0,
+				);
+			}
+			$dest_items = ( isset( $dest_sec['items'] ) && is_array( $dest_sec['items'] ) ) ? $dest_sec['items'] : array();
+			$src_items  = ( isset( $src_sec['items'] ) && is_array( $src_sec['items'] ) ) ? $src_sec['items'] : array();
+
+			$is_truncated = ! empty( $src_sec['truncated'] ) || ! empty( $dest_sec['truncated'] );
+			if ( $is_truncated ) {
+				$summary['truncated_sections']++;
+			}
 
 			$by_src_id = array();
 			$by_sku    = array();
@@ -891,61 +1064,81 @@ class SM_Sync_Diff {
 
 			foreach ( $dest_items as $di ) {
 				if ( ! empty( $di['source_id'] ) ) {
-					$by_src_id[ (int) $di['source_id'] ] = $di;
+					$by_src_id[ (int) $di['source_id'] ][] = $di;
 				}
 				if ( ! empty( $di['sku'] ) ) {
-					$by_sku[ strtolower( (string) $di['sku'] ) ] = $di;
+					$by_sku[ strtolower( (string) $di['sku'] ) ][] = $di;
 				}
 				if ( ! empty( $di['path_key'] ) ) {
-					$by_path[ strtolower( (string) $di['path_key'] ) ] = $di;
+					$by_path[ strtolower( (string) $di['path_key'] ) ][] = $di;
 				} elseif ( ! empty( $di['slug'] ) ) {
 					$d_parent = ! empty( $di['parent_slug'] ) ? strtolower( (string) $di['parent_slug'] ) . '/' : '';
-					$by_path[ $d_parent . strtolower( (string) $di['slug'] ) ] = $di;
+					$by_path[ $d_parent . strtolower( (string) $di['slug'] ) ][] = $di;
 				}
 				if ( ! empty( $di['slug'] ) ) {
-					$by_slug[ strtolower( (string) $di['slug'] ) ] = $di;
+					$by_slug[ strtolower( (string) $di['slug'] ) ][] = $di;
 				}
 				if ( ! empty( $di['email'] ) ) {
-					$by_email[ strtolower( (string) $di['email'] ) ] = $di;
+					$by_email[ strtolower( (string) $di['email'] ) ][] = $di;
 				}
 				if ( ! empty( $di['mobile'] ) ) {
-					$by_mobile[ (string) $di['mobile'] ] = $di;
+					$by_mobile[ (string) $di['mobile'] ][] = $di;
 				}
 				if ( ! empty( $di['order_number'] ) ) {
-					$by_onum[ (string) $di['order_number'] ] = $di;
+					$by_onum[ (string) $di['order_number'] ][] = $di;
 				}
 				if ( ! empty( $di['business_key'] ) ) {
-					$by_bkey[ strtolower( (string) $di['business_key'] ) ] = $di;
+					$by_bkey[ strtolower( (string) $di['business_key'] ) ][] = $di;
 				}
 			}
 
 			$sec_stats        = array( 'total' => 0, 'synced' => 0, 'outdated' => 0, 'missing' => 0, 'orphans' => 0 );
 			$rows             = array();
 			$matched_dest_ids = array();
+			$pick_unmatched   = function ( $candidates, $require_root = false ) use ( &$matched_dest_ids ) {
+				foreach ( (array) $candidates as $cand ) {
+					$cid = isset( $cand['id'] ) ? (int) $cand['id'] : 0;
+					if ( $cid > 0 && isset( $matched_dest_ids[ $cid ] ) ) {
+						continue;
+					}
+					if ( $require_root && ! empty( $cand['parent_slug'] ) ) {
+						continue;
+					}
+					return $cand;
+				}
+				return null;
+			};
 
-			foreach ( (array) ( isset( $src_sec['items'] ) ? $src_sec['items'] : array() ) as $si ) {
-				$match    = null;
-				$si_path  = ! empty( $si['path_key'] )
+			foreach ( $src_items as $si ) {
+				$match     = null;
+				$si_path   = ! empty( $si['path_key'] )
 					? strtolower( (string) $si['path_key'] )
 					: ( ! empty( $si['slug'] ) ? ( ( ! empty( $si['parent_slug'] ) ? strtolower( (string) $si['parent_slug'] ) . '/' : '' ) . strtolower( (string) $si['slug'] ) ) : '' );
 				$is_nested = ( false !== strpos( $si_path, '/' ) );
 
 				if ( isset( $by_src_id[ (int) $si['id'] ] ) ) {
-					$match = $by_src_id[ (int) $si['id'] ];
-				} elseif ( ! empty( $si['sku'] ) && isset( $by_sku[ strtolower( (string) $si['sku'] ) ] ) ) {
-					$match = $by_sku[ strtolower( (string) $si['sku'] ) ];
-				} elseif ( '' !== $si_path && isset( $by_path[ $si_path ] ) ) {
-					$match = $by_path[ $si_path ];
-				} elseif ( ! $is_nested && ! empty( $si['slug'] ) && isset( $by_slug[ strtolower( (string) $si['slug'] ) ] ) && empty( $by_slug[ strtolower( (string) $si['slug'] ) ]['parent_slug'] ) ) {
-					$match = $by_slug[ strtolower( (string) $si['slug'] ) ];
-				} elseif ( ! empty( $si['email'] ) && isset( $by_email[ strtolower( (string) $si['email'] ) ] ) ) {
-					$match = $by_email[ strtolower( (string) $si['email'] ) ];
-				} elseif ( ! empty( $si['mobile'] ) && isset( $by_mobile[ (string) $si['mobile'] ] ) ) {
-					$match = $by_mobile[ (string) $si['mobile'] ];
-				} elseif ( ! empty( $si['order_number'] ) && isset( $by_onum[ (string) $si['order_number'] ] ) ) {
-					$match = $by_onum[ (string) $si['order_number'] ];
-				} elseif ( in_array( $src_sec['entity'], array( 'coupon', 'review' ), true ) && ! empty( $si['business_key'] ) && isset( $by_bkey[ strtolower( (string) $si['business_key'] ) ] ) ) {
-					$match = $by_bkey[ strtolower( (string) $si['business_key'] ) ];
+					$match = $pick_unmatched( $by_src_id[ (int) $si['id'] ] );
+				}
+				if ( null === $match && ! empty( $si['sku'] ) && isset( $by_sku[ strtolower( (string) $si['sku'] ) ] ) ) {
+					$match = $pick_unmatched( $by_sku[ strtolower( (string) $si['sku'] ) ] );
+				}
+				if ( null === $match && '' !== $si_path && isset( $by_path[ $si_path ] ) ) {
+					$match = $pick_unmatched( $by_path[ $si_path ] );
+				}
+				if ( null === $match && ! $is_nested && ! empty( $si['slug'] ) && isset( $by_slug[ strtolower( (string) $si['slug'] ) ] ) ) {
+					$match = $pick_unmatched( $by_slug[ strtolower( (string) $si['slug'] ) ], true );
+				}
+				if ( null === $match && ! empty( $si['email'] ) && isset( $by_email[ strtolower( (string) $si['email'] ) ] ) ) {
+					$match = $pick_unmatched( $by_email[ strtolower( (string) $si['email'] ) ] );
+				}
+				if ( null === $match && ! empty( $si['mobile'] ) && isset( $by_mobile[ (string) $si['mobile'] ] ) ) {
+					$match = $pick_unmatched( $by_mobile[ (string) $si['mobile'] ] );
+				}
+				if ( null === $match && ! empty( $si['order_number'] ) && isset( $by_onum[ (string) $si['order_number'] ] ) ) {
+					$match = $pick_unmatched( $by_onum[ (string) $si['order_number'] ] );
+				}
+				if ( null === $match && in_array( $src_sec['entity'], array( 'coupon', 'review' ), true ) && ! empty( $si['business_key'] ) && isset( $by_bkey[ strtolower( (string) $si['business_key'] ) ] ) ) {
+					$match = $pick_unmatched( $by_bkey[ strtolower( (string) $si['business_key'] ) ] );
 				}
 
 				$diff_state  = 'missing';
@@ -1000,6 +1193,7 @@ class SM_Sync_Diff {
 					'entity'       => $src_sec['entity'],
 					'post_type'    => isset( $si['post_type'] ) ? (string) $si['post_type'] : ( isset( $src_sec['cpt_slug'] ) ? (string) $src_sec['cpt_slug'] : '' ),
 					'taxonomy'     => isset( $si['taxonomy'] ) ? (string) $si['taxonomy'] : ( isset( $src_sec['taxonomy'] ) ? (string) $src_sec['taxonomy'] : '' ),
+					'slug'         => isset( $si['slug'] ) ? (string) $si['slug'] : '',
 					'parent_slug'  => isset( $si['parent_slug'] ) ? (string) $si['parent_slug'] : '',
 					'title'        => $si['title'],
 					'business_key' => isset( $si['business_key'] ) ? $si['business_key'] : '',
@@ -1009,55 +1203,94 @@ class SM_Sync_Diff {
 				);
 			}
 
-			// Detect Destination Orphans (items present on Destination that do not exist on Source)
-			foreach ( $dest_items as $di ) {
-				$did = isset( $di['id'] ) ? (int) $di['id'] : 0;
-				if ( $did <= 0 || isset( $matched_dest_ids[ $did ] ) ) {
-					continue;
+			// Detect Destination Orphans only when neither Source nor Destination was truncated
+			if ( ! $is_truncated ) {
+				foreach ( $dest_items as $di ) {
+					$did = isset( $di['id'] ) ? (int) $di['id'] : 0;
+					if ( $did <= 0 || isset( $matched_dest_ids[ $did ] ) ) {
+						continue;
+					}
+					$sec_stats['orphans']++;
+					$summary['orphans']++;
+					$rows[] = array(
+						'id'           => 0,
+						'dest_id'      => $did,
+						'entity'       => $src_sec['entity'],
+						'post_type'    => isset( $di['post_type'] ) ? (string) $di['post_type'] : ( isset( $src_sec['cpt_slug'] ) ? (string) $src_sec['cpt_slug'] : '' ),
+						'taxonomy'     => isset( $di['taxonomy'] ) ? (string) $di['taxonomy'] : ( isset( $src_sec['taxonomy'] ) ? (string) $src_sec['taxonomy'] : '' ),
+						'slug'         => isset( $di['slug'] ) ? (string) $di['slug'] : '',
+						'parent_slug'  => isset( $di['parent_slug'] ) ? (string) $di['parent_slug'] : '',
+						'title'        => isset( $di['title'] ) ? (string) $di['title'] : ( '#' . $did ),
+						'business_key' => isset( $di['business_key'] ) ? (string) $di['business_key'] : '',
+						'status'       => isset( $di['status'] ) ? (string) $di['status'] : '',
+						'diff_state'   => 'orphan',
+						'diff_reason'  => 'اضافی در مقصد (در مبدا وجود ندارد)',
+					);
 				}
-				$sec_stats['orphans']++;
-				$summary['orphans']++;
-				$rows[] = array(
-					'id'           => 0,
-					'dest_id'      => $did,
-					'entity'       => $src_sec['entity'],
-					'post_type'    => isset( $di['post_type'] ) ? (string) $di['post_type'] : ( isset( $src_sec['cpt_slug'] ) ? (string) $src_sec['cpt_slug'] : '' ),
-					'taxonomy'     => isset( $di['taxonomy'] ) ? (string) $di['taxonomy'] : ( isset( $src_sec['taxonomy'] ) ? (string) $src_sec['taxonomy'] : '' ),
-					'parent_slug'  => isset( $di['parent_slug'] ) ? (string) $di['parent_slug'] : '',
-					'title'        => isset( $di['title'] ) ? (string) $di['title'] : ( '#' . $did ),
-					'business_key' => isset( $di['business_key'] ) ? (string) $di['business_key'] : '',
-					'status'       => isset( $di['status'] ) ? (string) $di['status'] : '',
-					'diff_state'   => 'orphan',
-					'diff_reason'  => 'اضافی در مقصد (در مبدا وجود ندارد)',
-				);
 			}
 
-			// Sort rows: missing first, then outdated, then orphans, then synced
+			// Precompute hierarchy depths (parents before children) for terms, pages, and hierarchical CPTs
+			$parent_map = array();
+			foreach ( $rows as $r ) {
+				$rs = ! empty( $r['slug'] ) ? strtolower( (string) $r['slug'] ) : '';
+				if ( '' !== $rs && ! empty( $r['parent_slug'] ) ) {
+					$parent_map[ $rs ] = strtolower( (string) $r['parent_slug'] );
+				}
+			}
+			$depth_cache = array();
+			$get_depth   = function ( $row ) use ( $parent_map, &$depth_cache ) {
+				$ps = ! empty( $row['parent_slug'] ) ? strtolower( (string) $row['parent_slug'] ) : '';
+				if ( '' === $ps ) {
+					return 0;
+				}
+				$slug_key = ! empty( $row['slug'] ) ? strtolower( (string) $row['slug'] ) : ( '__p:' . $ps );
+				if ( isset( $depth_cache[ $slug_key ] ) ) {
+					return $depth_cache[ $slug_key ];
+				}
+				$depth   = 0;
+				$curr    = $ps;
+				$visited = array( $slug_key => true );
+				while ( '' !== $curr && $depth < 32 ) {
+					$depth++;
+					if ( isset( $visited[ $curr ] ) ) {
+						break;
+					}
+					$visited[ $curr ] = true;
+					$curr = isset( $parent_map[ $curr ] ) ? $parent_map[ $curr ] : '';
+				}
+				$depth_cache[ $slug_key ] = $depth;
+				return $depth;
+			};
+
+			// Sort rows: missing first, then outdated, then orphans, then synced; parents before children within state
 			$order_weight = array( 'missing' => 0, 'outdated' => 1, 'orphan' => 2, 'synced' => 3 );
-			usort( $rows, function ( $a, $b ) use ( $order_weight ) {
+			usort( $rows, function ( $a, $b ) use ( $order_weight, $get_depth ) {
 				$wa = isset( $order_weight[ $a['diff_state'] ] ) ? $order_weight[ $a['diff_state'] ] : 3;
 				$wb = isset( $order_weight[ $b['diff_state'] ] ) ? $order_weight[ $b['diff_state'] ] : 3;
 				if ( $wa !== $wb ) {
 					return $wa <=> $wb;
 				}
+				$da = $get_depth( $a );
+				$db = $get_depth( $b );
+				if ( $da !== $db ) {
+					return $da <=> $db;
+				}
 				if ( 'term' === $a['entity'] ) {
-					$pa = '' === $a['parent_slug'] ? 0 : 1;
-					$pb = '' === $b['parent_slug'] ? 0 : 1;
-					if ( $pa !== $pb ) {
-						return $pa <=> $pb;
-					}
 					return $a['id'] <=> $b['id'];
 				}
 				return $b['id'] <=> $a['id'];
 			} );
 
 			$report[] = array(
-				'id'       => $sec_id,
-				'entity'   => $src_sec['entity'],
-				'cpt_slug' => isset( $src_sec['cpt_slug'] ) ? $src_sec['cpt_slug'] : '',
-				'title'    => $src_sec['title'],
-				'stats'    => $sec_stats,
-				'items'    => $rows,
+				'id'           => $sec_id,
+				'entity'       => $src_sec['entity'],
+				'cpt_slug'     => isset( $src_sec['cpt_slug'] ) ? $src_sec['cpt_slug'] : '',
+				'title'        => $src_sec['title'],
+				'truncated'    => $is_truncated,
+				'source_total' => isset( $src_sec['total_count'] ) ? (int) $src_sec['total_count'] : count( $src_items ),
+				'dest_total'   => isset( $dest_sec['total_count'] ) ? (int) $dest_sec['total_count'] : count( $dest_items ),
+				'stats'        => $sec_stats,
+				'items'        => $rows,
 			);
 		}
 

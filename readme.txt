@@ -4,7 +4,7 @@ Tags: woocommerce, migration, export, import, rebuild
 Requires at least: 6.0
 Tested up to: 6.7
 Requires PHP: 7.4
-Stable tag: 7.0.0
+Stable tag: 7.0.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -28,7 +28,7 @@ Site Mover helps developers and store owners rebuild bloated WordPress & WooComm
 == Installation ==
 
 1. Upload `site-mover.zip` via **Plugins > Add New > Upload Plugin** and activate it.
-2. (Optional for Persian local font) Place `Vazirmatn-Regular.woff2`, `Vazirmatn-Medium.woff2`, and `Vazirmatn-Bold.woff2` into `assets/fonts/vazirmatn/`.
+2. Vazirmatn variable fonts (`vazirmatn-arabic.woff2`, `vazirmatn-latin-ext.woff2`, `vazirmatn-latin.woff2`) are already bundled in `assets/fonts/vazirmatn/` for the RTL Persian interface.
 3. Navigate to **Site Mover** in your WordPress Dashboard.
 
 == Frequently Asked Questions ==
@@ -40,6 +40,12 @@ No. Site Mover uses standard WordPress and WooCommerce APIs (`wc_get_orders()`, 
 Yes. Upload the ZIP via FTP/File Manager into `wp-content/uploads/site-mover-inbox/` and select it directly inside the Import tab, or use `wp site-mover import --file=/path/to/export.zip`.
 
 == Changelog ==
+
+= 7.0.1 =
+* **Security & Crypto Hardening:** Strengthened Anti-SSRF cloud metadata protection (`169.254.0.0/16`, `100.100.100.200`, obfuscated octal/hex/decimal/shorthand IPv4, IPv6 zone IDs, `fd00:ec2::254`, `fe80::/10`, `::ffff:0:0/96`, NAT64 `64:ff9b::/96`, backslash/userinfo bypasses, and DNS A/AAAA resolution); added `SM_Security::is_privileged_user()` to block collisions against custom privileged roles across Importer and Live Sync; bound HMAC v2 signatures to endpoint with v1 backward compatibility; validated password hashes and suppressed email/password-change emails on user sync; enforced `http`/`https` webhook schemes and recursively redacted sensitive context keys; isolated ZIP download nonce, masked `shared_secret`, added `Referrer-Policy: no-referrer` and RFC 5987 UTF-8 download headers, and hardened GitHub Actions `release.yml`.
+* **Data Integrity & Migration Fixes:** Added `_yoast_wpseo_desc` to allowed SEO meta; extracted bare and inline upload URLs in `SM_Media_Filter`; supported custom source upload prefixes, protocol-relative URLs, and percent-encoded UTF-8 media remapping; removed fatal private `SM_Meta_Filter::unwrap()` call in `SM_Exporter`, preserved line/fee `taxes`, shipping `meta`, and coupon `post_date_gmt`, and validated archive writes/checksums; sorted pages hierarchically before chunking, preserved existing `post_parent` under `merge_meta`, merged built-in post type custom taxonomies in `persist_imported_cpt_schema()`, verified `file_exists()` on media dedup, used single-save `new WC_Order()` with stock/coupon-usage guards and shipping tax key `1`, improved nav menu dedup and `nav_menu_locations` preservation, guarded `show_on_front='page'` when IDs are 0, moved rollback journal entities to split `sm_import_journal_*` options (with inline fallback and uninstall cleanup), and percent-encoded non-ASCII bytes in Apache/Nginx redirects per RFC 9110.
+* **Sync & Fault-Tolerance Fixes:** Scoped failed-queue keys by target URL with `suppress_alert`, `page_path`, `max_retries_alerted` (alert once), and legacy key cleanup; added atomic token-locked retry/scheduler locks with SQL CAS stale cleanup and object-cache invalidation (`wp_cache_delete`); added `flush_queue()` 18s budget & circuit breaker and `retry_failed_queue()` 240s budget; prevented nested page slug fallback to root pages, rejected trashed/auto-draft coupons, hooked `woocommerce_order_note_added`, filtered `comment_type` in review sync with `trash`/`spam` propagation, stopped false orphans on truncated Live Diff scans, required `.zip` presence in scheduled retention pruning, and buffered unpersisted log entries in `SM_Logger` without drops or duplicates.
+* **UI, Contracts & Runtime Verification:** Restored async custom meta selections via `pendingProfileMetaConfig`/`applyCustomMetaSelections()`, added Live Diff truncated warnings, re-validated wizard step 4 on export submit, stripped `www.` in profile origin keys, removed unsafe `innerHTML` and `+ err.message +` concatenations, eliminated PHP 8.2+ dynamic property deprecation in test mocks, and expanded the test suite to 107 passing tests across PHP 7.4–8.4 with zero warnings/deprecations.
 
 = 7.0.0 =
 * **22 Major New Professional Features:**

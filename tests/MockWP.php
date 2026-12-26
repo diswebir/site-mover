@@ -37,6 +37,7 @@ class SM_Mock_State {
 	public static $nav_menu_items   = array();
 	public static $theme_mods       = array();
 	public static $emails           = array();
+	public static $cache_deletes    = array();
 	public static $http_force_fail  = false;
 	public static $current_user_cap = true;
 	public static $nonce_valid      = true;
@@ -65,6 +66,7 @@ class SM_Mock_State {
 		self::$nav_menu_items   = array();
 		self::$theme_mods       = array();
 		self::$emails           = array();
+		self::$cache_deletes    = array();
 		self::$http_force_fail  = false;
 		self::$current_user_cap = true;
 		self::$nonce_valid      = true;
@@ -128,9 +130,21 @@ class SM_Mock_WPDB {
 			}
 			return $deleted;
 		}
+		if ( preg_match( "/DELETE\s+FROM\s+wp_options\s+WHERE\s+option_name\s*=\s*'([^']+)'\s+AND\s+option_value\s*=\s*'([^']*)'/i", $sql, $m ) ) {
+			$k = $m[1];
+			$v = $m[2];
+			if ( array_key_exists( $k, SM_Mock_State::$options ) && (string) SM_Mock_State::$options[ $k ] === $v ) {
+				unset( SM_Mock_State::$options[ $k ] );
+				return 1;
+			}
+			return 0;
+		}
 		if ( preg_match( "/DELETE\s+FROM\s+wp_options\s+WHERE\s+option_name\s*=\s*'([^']+)'/i", $sql, $m ) ) {
-			unset( SM_Mock_State::$options[ $m[1] ] );
-			return 1;
+			if ( array_key_exists( $m[1], SM_Mock_State::$options ) ) {
+				unset( SM_Mock_State::$options[ $m[1] ] );
+				return 1;
+			}
+			return 0;
 		}
 		return 1;
 	}
@@ -178,7 +192,8 @@ if ( ! class_exists( 'WP_User' ) ) {
 		public $last_name  = '';
 		public $user_registered = '2025-01-15 10:00:00';
 		public $roles = array();
-		public $caps  = array();
+		public $caps    = array();
+		public $allcaps = array();
 		public function __construct( $data = array() ) {
 			foreach ( $data as $k => $v ) {
 				$this->$k = $v;
@@ -201,7 +216,14 @@ if ( ! function_exists( 'sanitize_email' ) ) { function sanitize_email( $e ) { r
 if ( ! function_exists( 'is_email' ) ) { function is_email( $e ) { return (bool) filter_var( $e, FILTER_VALIDATE_EMAIL ); } }
 if ( ! function_exists( 'wp_kses_post' ) ) { function wp_kses_post( $s ) { return (string) $s; } }
 if ( ! function_exists( 'maybe_unserialize' ) ) { function maybe_unserialize( $v ) { return is_string( $v ) && preg_match( '/^(a|O|s|i|b|d):/', $v ) ? @unserialize( $v ) : $v; } }
-if ( ! function_exists( 'wp_unslash' ) ) { function wp_unslash( $v ) { return is_string( $v ) ? stripslashes( $v ) : $v; } }
+if ( ! function_exists( 'wp_unslash' ) ) {
+	function wp_unslash( $v ) {
+		if ( is_array( $v ) ) {
+			return array_map( 'wp_unslash', $v );
+		}
+		return is_string( $v ) ? stripslashes( $v ) : $v;
+	}
+}
 if ( ! function_exists( 'esc_html' ) ) { function esc_html( $t ) { return htmlspecialchars( (string) $t, ENT_QUOTES, 'UTF-8' ); } }
 if ( ! function_exists( 'esc_attr' ) ) { function esc_attr( $t ) { return htmlspecialchars( (string) $t, ENT_QUOTES, 'UTF-8' ); } }
 if ( ! function_exists( 'esc_url' ) ) { function esc_url( $u ) { return filter_var( (string) $u, FILTER_SANITIZE_URL ); } }
@@ -319,6 +341,18 @@ if ( ! function_exists( 'get_post' ) ) {
 		return isset( SM_Mock_State::$posts[ $id ] ) ? SM_Mock_State::$posts[ $id ] : null;
 	}
 }
+if ( ! function_exists( 'get_post_type' ) ) {
+	function get_post_type( $post = null ) {
+		$p = get_post( $post );
+		return $p && isset( $p->post_type ) ? $p->post_type : false;
+	}
+}
+if ( ! function_exists( 'get_post_status' ) ) {
+	function get_post_status( $post = null ) {
+		$p = get_post( $post );
+		return $p && isset( $p->post_status ) ? $p->post_status : false;
+	}
+}
 if ( ! function_exists( 'get_posts' ) ) {
 	function get_posts( $args = array() ) {
 		$out       = array_values( SM_Mock_State::$posts );
@@ -327,6 +361,23 @@ if ( ! function_exists( 'get_posts' ) ) {
 			$allowed_types = (array) $post_type;
 			$out = array_values( array_filter( $out, function ( $p ) use ( $allowed_types ) {
 				return in_array( $p->post_type, $allowed_types, true );
+			} ) );
+		}
+		if ( isset( $args['post_status'] ) ) {
+			$ps = $args['post_status'];
+			if ( 'any' === $ps ) {
+				$out = array_values( array_filter( $out, function ( $p ) {
+					return ! in_array( $p->post_status, array( 'trash', 'auto-draft', 'inherit' ), true );
+				} ) );
+			} else {
+				$allowed_st = (array) $ps;
+				$out = array_values( array_filter( $out, function ( $p ) use ( $allowed_st ) {
+					return in_array( $p->post_status, $allowed_st, true );
+				} ) );
+			}
+		} elseif ( 'attachment' !== $post_type ) {
+			$out = array_values( array_filter( $out, function ( $p ) {
+				return ! in_array( $p->post_status, array( 'trash', 'auto-draft' ), true );
 			} ) );
 		}
 		if ( ! empty( $args['name'] ) ) {
@@ -348,6 +399,9 @@ if ( ! function_exists( 'get_posts' ) ) {
 				return (int) $p->post_parent === $pp;
 			} ) );
 		}
+		if ( ! empty( $args['posts_per_page'] ) && (int) $args['posts_per_page'] > 0 ) {
+			$out = array_slice( $out, 0, (int) $args['posts_per_page'] );
+		}
 		if ( isset( $args['fields'] ) && 'ids' === $args['fields'] ) {
 			return array_map( function ( $p ) { return (int) $p->ID; }, $out );
 		}
@@ -365,7 +419,31 @@ if ( ! function_exists( 'wp_get_original_image_path' ) ) {
 		return ! empty( $meta['original_image'] ) ? dirname( $file ) . '/' . $meta['original_image'] : $file;
 	}
 }
-if ( ! function_exists( 'wp_insert_attachment' ) ) { function wp_insert_attachment( $a, $f ) { $id = SM_Mock_State::next_id(); SM_Mock_State::$attachments[ $id ] = $f; return $id; } }
+if ( ! function_exists( 'wp_insert_attachment' ) ) {
+	function wp_insert_attachment( $a, $f ) {
+		$id = SM_Mock_State::next_id();
+		SM_Mock_State::$attachments[ $id ] = $f;
+		SM_Mock_State::$posts[ $id ] = (object) array(
+			'ID'                => $id,
+			'post_type'         => 'attachment',
+			'post_title'        => isset( $a['post_title'] ) ? $a['post_title'] : basename( (string) $f ),
+			'post_name'         => sanitize_title( basename( (string) $f ) ),
+			'post_content'      => '',
+			'post_excerpt'      => '',
+			'post_status'       => isset( $a['post_status'] ) ? $a['post_status'] : 'inherit',
+			'post_author'       => 1,
+			'post_parent'       => isset( $a['post_parent'] ) ? (int) $a['post_parent'] : 0,
+			'menu_order'        => 0,
+			'comment_status'    => 'closed',
+			'ping_status'       => 'closed',
+			'post_date'         => '2026-01-01 10:00:00',
+			'post_date_gmt'     => '2026-01-01 10:00:00',
+			'post_modified'     => '2026-01-01 10:00:00',
+			'post_modified_gmt' => '2026-01-01 10:00:00',
+		);
+		return $id;
+	}
+}
 if ( ! function_exists( 'wp_generate_attachment_metadata' ) ) { function wp_generate_attachment_metadata( $id, $f ) { $m = array( 'file' => basename( $f ), 'sizes' => array(), 'regenerated' => true ); SM_Mock_State::$attachment_meta[ $id ] = $m; return $m; } }
 if ( ! function_exists( 'wp_update_attachment_metadata' ) ) { function wp_update_attachment_metadata( $id, $m ) { SM_Mock_State::$attachment_meta[ $id ] = $m; return true; } }
 if ( ! function_exists( 'wp_json_encode' ) ) { function wp_json_encode( $d, $o = 0 ) { return json_encode( $d, $o | JSON_UNESCAPED_UNICODE ); } }
@@ -413,6 +491,12 @@ if ( ! function_exists( 'get_transient' ) ) {
 if ( ! function_exists( 'set_transient' ) ) {
 	function set_transient( $key, $val, $exp = 0 ) {
 		SM_Mock_State::$transients[ $key ] = $val;
+		return true;
+	}
+}
+if ( ! function_exists( 'delete_transient' ) ) {
+	function delete_transient( $key ) {
+		unset( SM_Mock_State::$transients[ $key ] );
 		return true;
 	}
 }
@@ -738,6 +822,31 @@ if ( ! function_exists( 'post_type_exists' ) ) {
 if ( ! function_exists( 'taxonomy_exists' ) ) {
 	function taxonomy_exists( $tx ) {
 		return in_array( $tx, array( 'category', 'post_tag', 'product_cat', 'product_tag', 'product_type', 'product_visibility', 'product_shipping_class' ), true );
+	}
+}
+if ( ! function_exists( 'wp_cache_delete' ) ) {
+	function wp_cache_delete( $key, $group = '' ) {
+		SM_Mock_State::$cache_deletes[] = array( 'key' => (string) $key, 'group' => (string) $group );
+		return true;
+	}
+}
+if ( ! function_exists( 'user_can' ) ) {
+	function user_can( $user, $cap ) {
+		$u = is_numeric( $user ) ? get_userdata( (int) $user ) : $user;
+		if ( ! is_object( $u ) ) {
+			return false;
+		}
+		if ( isset( $u->allcaps ) && is_array( $u->allcaps ) && ! empty( $u->allcaps[ $cap ] ) ) {
+			return true;
+		}
+		if ( isset( $u->caps ) && is_array( $u->caps ) && ! empty( $u->caps[ $cap ] ) ) {
+			return true;
+		}
+		$roles = isset( $u->roles ) ? (array) $u->roles : array();
+		if ( in_array( 'administrator', $roles, true ) || in_array( 'super_admin', $roles, true ) ) {
+			return true;
+		}
+		return false;
 	}
 }
 

@@ -54,15 +54,39 @@ class SM_ID_Mapper {
 	}
 
 	public function save_to_file( $filepath ) {
-		return false !== file_put_contents( $filepath, SM_Security::safe_json_encode( $this->map ), LOCK_EX );
+		$dir = dirname( $filepath );
+		if ( ! is_dir( $dir ) ) {
+			return false;
+		}
+		$tmp = $filepath . '.tmp.' . getmypid();
+		$enc = SM_Security::safe_json_encode( $this->map );
+		if ( false === $enc ) {
+			return false;
+		}
+		if ( false === @file_put_contents( $tmp, $enc, LOCK_EX ) ) {
+			@unlink( $tmp );
+			return false;
+		}
+		if ( ! @rename( $tmp, $filepath ) ) {
+			@unlink( $tmp );
+			return false;
+		}
+		return true;
 	}
 
 	public function load_from_file( $filepath ) {
-		if ( file_exists( $filepath ) ) {
-			$decoded = json_decode( file_get_contents( $filepath ), true );
-			if ( is_array( $decoded ) ) {
-				$this->load_state( $decoded );
-			}
+		if ( ! file_exists( $filepath ) ) {
+			return false;
 		}
+		$raw = @file_get_contents( $filepath );
+		if ( ! is_string( $raw ) ) {
+			return false;
+		}
+		$decoded = json_decode( $raw, true );
+		if ( ! is_array( $decoded ) || ( function_exists( 'json_last_error' ) && JSON_ERROR_NONE !== json_last_error() ) ) {
+			return false;
+		}
+		$this->load_state( $decoded );
+		return true;
 	}
 }

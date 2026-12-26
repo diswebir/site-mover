@@ -30,6 +30,9 @@ class SM_Importer {
 	/** @var SM_Redirects|null Active 301 redirect collector */
 	private $redirects = null;
 
+	/** @var array|null Deferred 301 redirect entries resolved at finalize after parents/taxonomies/settings */
+	private $pending_redirects = null;
+
 	public function __construct( $logger = null, $mapper = null ) {
 		$this->logger = $logger instanceof SM_Logger ? $logger : new SM_Logger();
 		$this->mapper = $mapper instanceof SM_ID_Mapper ? $mapper : new SM_ID_Mapper();
@@ -51,14 +54,37 @@ class SM_Importer {
 		$this->journal['entities'][ $bucket ][] = $value;
 	}
 
+	private function is_meta_empty( $val ) {
+		return '' === $val || null === $val || array() === $val;
+	}
+
 	private function track_post_redirect( $old_permalink_path, $new_post_id, $entity_type ) {
 		if ( ! ( $this->redirects instanceof SM_Redirects ) || '' === (string) $old_permalink_path || (int) $new_post_id <= 0 ) {
 			return;
 		}
+		$old_path = '/' . ltrim( (string) $old_permalink_path, '/' );
+		if ( '/' === $old_path || false !== strpos( $old_path, '?' ) ) {
+			return;
+		}
+		if ( is_array( $this->pending_redirects ) ) {
+			$this->pending_redirects[] = array(
+				'old_path'    => $old_path,
+				'post_id'     => (int) $new_post_id,
+				'entity_type' => (string) $entity_type,
+			);
+			return;
+		}
+		if ( function_exists( 'get_post_status' ) ) {
+			$st = get_post_status( (int) $new_post_id );
+			if ( $st && 'publish' !== $st ) {
+				return;
+			}
+		}
 		if ( function_exists( 'get_permalink' ) ) {
 			$new_url = (string) get_permalink( (int) $new_post_id );
-			if ( '' !== $new_url ) {
-				$this->redirects->record( $old_permalink_path, $new_url, $entity_type, 301 );
+			$query   = '' !== $new_url ? parse_url( $new_url, PHP_URL_QUERY ) : null;
+			if ( '' !== $new_url && ( null === $query || '' === (string) $query ) ) {
+				$this->redirects->record( $old_path, $new_url, $entity_type, 301 );
 			}
 		}
 	}
@@ -96,7 +122,27 @@ class SM_Importer {
 
 	public function resolve_safe_author_id( $old_author_id, $mapper, $fallback_id = 1 ) {
 		$mapped = $mapper->get( 'user', $old_author_id );
-		return $mapped > 0 ? $mapped : max( 1, (int) $fallback_id );
+		if ( $mapped > 0 ) {
+			return $mapped;
+		}
+		$fallback = (int) $fallback_id;
+		if ( $fallback > 0 ) {
+			return $fallback;
+		}
+		if ( function_exists( 'get_users' ) ) {
+			$admins = get_users( array(
+				'role'   => 'administrator',
+				'number' => 1,
+				'fields' => 'ID',
+			) );
+			if ( ! empty( $admins ) ) {
+				$aid = is_object( $admins[0] ) ? (int) $admins[0]->ID : (int) $admins[0];
+				if ( $aid > 0 ) {
+					return $aid;
+				}
+			}
+		}
+		return 1;
 	}
 
 	public function restore_hashed_password( $user_id, $hashed_pass ) {
@@ -109,12 +155,18 @@ class SM_Importer {
 			$hashed_pass,
 			(int) $user_id
 		);
-		return false !== $wpdb->query( $sql );
+		$ok = ( false !== $wpdb->query( $sql ) );
+		if ( $ok && function_exists( 'clean_user_cache' ) ) {
+			clean_user_cache( (int) $user_id );
+		}
+		return $ok;
 	}
 
 	public function find_existing_user_by_business_key( $email, $mobile = '' ) {
-		$email = sanitize_email( (string) $email );
-		if ( '' !== $email && is_email( $email ) ) {
+		$email          = sanitize_email( (string) $email );
+		$is_real_email  = ( '' !== $email && is_email( $email ) );
+		$is_placeholder = $is_real_email && (bool) preg_match( '/@(migrated\.local|example\.invalid)$/i', $email );
+		if ( $is_real_email ) {
 			$by_email = get_user_by( 'email', $email );
 			if ( $by_email ) {
 				return $by_email;
@@ -122,7 +174,7 @@ class SM_Importer {
 		}
 
 		$norm_mobile = SM_Security::normalize_mobile( $mobile );
-		if ( '' !== $norm_mobile ) {
+		if ( strlen( $norm_mobile ) >= 7 && ! preg_match( '/^(\d)\1+$/', $norm_mobile ) ) {
 			$tail10     = strlen( $norm_mobile ) >= 10 ? substr( $norm_mobile, -10 ) : $norm_mobile;
 			$fa_digits  = array( '۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹' );
 			$en_digits  = array( '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' );
@@ -148,6 +200,13 @@ class SM_Importer {
 					$cand_dig_no = SM_Security::normalize_mobile( get_user_meta( $cand->ID, 'digits_phone_no', true ) );
 					$cand_mob    = SM_Security::normalize_mobile( get_user_meta( $cand->ID, 'mobile', true ) );
 					if ( $cand_norm === $norm_mobile || $cand_bill === $norm_mobile || $cand_dig === $norm_mobile || $cand_dig_no === $norm_mobile || $cand_mob === $norm_mobile ) {
+						if ( $is_real_email && ! $is_placeholder && ! empty( $cand->user_email ) ) {
+							$cand_email       = strtolower( trim( (string) $cand->user_email ) );
+							$cand_placeholder = (bool) preg_match( '/@(migrated\.local|example\.invalid)$/i', $cand_email );
+							if ( ! $cand_placeholder && $cand_email !== strtolower( $email ) ) {
+								continue;
+							}
+						}
 						return $cand;
 					}
 				}
@@ -180,10 +239,8 @@ class SM_Importer {
 
 		$existing = $this->find_existing_user_by_business_key( $email, $mobile );
 		if ( $existing ) {
-			// BUG-07 fix: Never link a migrated customer record to an existing destination administrator!
-			$existing_roles = isset( $existing->roles ) ? (array) $existing->roles : array();
-			if ( ! empty( array_intersect( $existing_roles, SM_Security::FORBIDDEN_DEFAULT_ROLES ) )
-				|| ( ! empty( $existing->ID ) && function_exists( 'is_multisite' ) && is_multisite() && function_exists( 'is_super_admin' ) && is_super_admin( $existing->ID ) ) ) {
+			// BUG-07 fix: Never link a migrated customer record to an existing destination administrator or custom privileged role!
+			if ( SM_Security::is_privileged_user( $existing ) ) {
 				$this->logger->warning( 'Blocked admin email/mobile collision on destination user', array( 'email' => $email ) );
 				return array( 'action' => 'admin_collision_blocked', 'new_id' => 0 );
 			}
@@ -200,9 +257,9 @@ class SM_Importer {
 				) );
 			}
 			if ( ! empty( $record['meta'] ) && is_array( $record['meta'] ) ) {
-				$clean_meta = SM_Meta_Filter::filter_user_meta( $record['meta'], $extra_user_meta, $include_wallet );
+				$clean_meta = SM_Meta_Filter::filter_user_meta( $record['meta'], $extra_user_meta, $include_wallet, false );
 				foreach ( $clean_meta as $mk => $mv ) {
-					if ( 'merge_meta' === $this->conflict_policy && '' !== (string) get_user_meta( $existing->ID, $mk, true ) ) {
+					if ( 'merge_meta' === $this->conflict_policy && ! $this->is_meta_empty( get_user_meta( $existing->ID, $mk, true ) ) ) {
 						continue;
 					}
 					SM_Security::safe_update_meta( 'user', $existing->ID, $mk, SM_Security::safe_unserialize( $mv ) );
@@ -219,13 +276,35 @@ class SM_Importer {
 			return array( 'action' => 'dry_run_create', 'new_id' => 0 );
 		}
 
+		$clean_roles = array();
+		if ( ! empty( $record['roles'] ) ) {
+			foreach ( array_values( array_filter( array_map( 'sanitize_key', (array) $record['roles'] ) ) ) as $rk ) {
+				if ( in_array( $rk, $allowed_roles, true ) && ! in_array( $rk, SM_Security::FORBIDDEN_DEFAULT_ROLES, true ) ) {
+					$clean_roles[] = $rk;
+				}
+			}
+		}
+		$clean_roles = array_values( array_unique( $clean_roles ) );
+		if ( empty( $clean_roles ) ) {
+			return array( 'action' => 'blocked_role', 'new_id' => 0 );
+		}
+
 		$raw_login = ! empty( $record['user_login'] ) ? $record['user_login'] : ( '' !== $mobile ? $mobile : $email );
 		$login     = function_exists( 'sanitize_user' ) ? sanitize_user( $raw_login, true ) : sanitize_text_field( $raw_login );
 		if ( '' === $login ) {
 			$login = 'customer_' . (int) $record['old_id'];
 		}
+		$login = substr( $login, 0, 60 );
 		if ( get_user_by( 'login', $login ) ) {
-			$login .= '_' . (int) $record['old_id'];
+			$suffix = '_' . (int) $record['old_id'];
+			$base   = substr( $login, 0, max( 1, 60 - strlen( $suffix ) ) );
+			$login  = $base . $suffix;
+			$idx    = 1;
+			while ( get_user_by( 'login', $login ) && $idx <= 50 ) {
+				$idx_suf = '_' . (int) $record['old_id'] . '_' . $idx;
+				$login   = substr( $base, 0, max( 1, 60 - strlen( $idx_suf ) ) ) . $idx_suf;
+				$idx++;
+			}
 		}
 
 		// BUG-08 fix: Guard empty or 0000-00-00 registration dates under MySQL strict mode
@@ -240,7 +319,7 @@ class SM_Importer {
 		}
 
 		try {
-			$primary_role = $record['roles'][0];
+			$primary_role = $clean_roles[0];
 			$new_id       = wp_insert_user( array(
 				'user_login'      => $login,
 				'user_email'      => is_email( $email ) ? $email : ( $mobile . '@migrated.local' ),
@@ -263,15 +342,12 @@ class SM_Importer {
 			return array( 'action' => 'error', 'new_id' => 0, 'error' => $new_id->get_error_message() );
 		}
 
-		// Preserve secondary eligible roles beyond roles[0]
-		if ( ! empty( $record['roles'] ) && count( (array) $record['roles'] ) > 1 && function_exists( 'get_userdata' ) ) {
+		// Preserve secondary eligible roles beyond $clean_roles[0]
+		if ( count( $clean_roles ) > 1 && function_exists( 'get_userdata' ) ) {
 			$uobj = get_userdata( $new_id );
 			if ( $uobj && method_exists( $uobj, 'add_role' ) ) {
-				foreach ( array_slice( (array) $record['roles'], 1 ) as $sec_role ) {
-					$sec_role = sanitize_key( (string) $sec_role );
-					if ( in_array( $sec_role, $allowed_roles, true ) && ! in_array( $sec_role, SM_Security::FORBIDDEN_DEFAULT_ROLES, true ) ) {
-						$uobj->add_role( $sec_role );
-					}
+				foreach ( array_slice( $clean_roles, 1 ) as $sec_role ) {
+					$uobj->add_role( $sec_role );
 				}
 			}
 		}
@@ -281,7 +357,7 @@ class SM_Importer {
 		}
 
 		if ( ! empty( $record['meta'] ) && is_array( $record['meta'] ) ) {
-			$clean_meta = SM_Meta_Filter::filter_user_meta( $record['meta'], $extra_user_meta, $include_wallet );
+			$clean_meta = SM_Meta_Filter::filter_user_meta( $record['meta'], $extra_user_meta, $include_wallet, false );
 			foreach ( $clean_meta as $mk => $mv ) {
 				$val = SM_Security::safe_unserialize( $mv );
 				SM_Security::safe_update_meta( 'user', $new_id, $mk, $val );
@@ -311,11 +387,14 @@ class SM_Importer {
 			return $imported;
 		}
 		foreach ( (array) $transactions as $tx ) {
+			$old_uid = isset( $tx['user_old_id'] ) ? (int) $tx['user_old_id'] : 0;
+			$new_uid = $this->mapper->get( 'user', $old_uid );
 			if ( $dry_run ) {
-				$imported++;
+				if ( $old_uid > 0 ) {
+					$imported++;
+				}
 				continue;
 			}
-			$new_uid = $this->mapper->get( 'user', $tx['user_old_id'] );
 			if ( $new_uid <= 0 ) {
 				continue;
 			}
@@ -330,7 +409,7 @@ class SM_Importer {
 			}
 			$details = trim( (string) $tx['details'] . ' ' . $marker );
 			if ( method_exists( $wpdb, 'insert' ) ) {
-				$wpdb->insert(
+				$ins_res = $wpdb->insert(
 					$table,
 					array(
 						'user_id'    => $new_uid,
@@ -345,7 +424,12 @@ class SM_Importer {
 					),
 					array( '%d', '%s', '%f', '%f', '%s', '%s', '%d', '%d', '%s' )
 				);
-				$imported++;
+				if ( false !== $ins_res && (int) $ins_res > 0 ) {
+					if ( ! empty( $wpdb->insert_id ) ) {
+						$this->track_created( 'wallet_tx', (int) $wpdb->insert_id );
+					}
+					$imported++;
+				}
 			}
 		}
 		return $imported;
@@ -362,14 +446,15 @@ class SM_Importer {
 		}
 	}
 
-	public function register_media_attachment( $dest_file, $title = '', $alt = '', $sha256 = '', $caption = '', $description = '' ) {
+	public function register_media_attachment( $dest_file, $title = '', $alt = '', $sha256 = '', $caption = '', $description = '', &$was_created = false ) {
+		$was_created = false;
 		if ( ! file_exists( $dest_file ) ) {
 			return 0;
 		}
 		if ( '' !== $sha256 && function_exists( 'get_posts' ) ) {
 			$existing = get_posts( array(
 				'post_type'        => 'attachment',
-				'post_status'      => 'any',
+				'post_status'      => array( 'inherit', 'private' ),
 				'meta_key'         => '_sm_source_media_hash',
 				'meta_value'       => $sha256,
 				'posts_per_page'   => 1,
@@ -377,7 +462,11 @@ class SM_Importer {
 				'suppress_filters' => true,
 			) );
 			if ( ! empty( $existing ) ) {
-				return (int) $existing[0];
+				$dup_id   = (int) $existing[0];
+				$dup_file = function_exists( 'get_attached_file' ) ? get_attached_file( $dup_id ) : '';
+				if ( is_string( $dup_file ) && '' !== $dup_file && file_exists( $dup_file ) ) {
+					return $dup_id;
+				}
 			}
 		}
 
@@ -390,9 +479,12 @@ class SM_Importer {
 			$ext_low = strtolower( pathinfo( $dest_file, PATHINFO_EXTENSION ) );
 			$mime    = isset( $ext_map[ $ext_low ] ) ? $ext_map[ $ext_low ] : 'application/octet-stream';
 		}
-		$upload  = wp_upload_dir();
-		$basedir = rtrim( SM_Security::normalize_path( $upload['basedir'] ), '/' );
-		$rel_for_guid = ltrim( substr( SM_Security::normalize_path( $dest_file ), strlen( $basedir ) ), '/' );
+		$upload       = wp_upload_dir();
+		$norm_base    = rtrim( SM_Security::normalize_path( $upload['basedir'] ), '/' ) . '/';
+		$norm_dest    = SM_Security::normalize_path( $dest_file );
+		$rel_for_guid = ( 0 === stripos( $norm_dest, $norm_base ) )
+			? ltrim( substr( $norm_dest, strlen( $norm_base ) ), '/' )
+			: basename( $norm_dest );
 		$guid    = rtrim( (string) $upload['baseurl'], '/' ) . '/' . $rel_for_guid;
 		$att_id  = wp_insert_attachment( array(
 			'guid'           => $guid,
@@ -406,6 +498,7 @@ class SM_Importer {
 		if ( is_wp_error( $att_id ) || ! $att_id ) {
 			return 0;
 		}
+		$was_created = true;
 
 		if ( 'image/svg+xml' !== $mime && function_exists( 'wp_generate_attachment_metadata' ) ) {
 			$meta = wp_generate_attachment_metadata( $att_id, $dest_file );
@@ -459,11 +552,31 @@ class SM_Importer {
 		if ( $mapped > 0 ) {
 			return $mapped;
 		}
+		$expected_ptype = $is_variation ? 'product_variation' : 'product';
+		if ( (int) $old_id > 0 && function_exists( 'get_posts' ) ) {
+			$by_src = get_posts( array(
+				'post_type'        => $expected_ptype,
+				'post_status'      => $is_variation ? array( 'publish', 'private' ) : 'any',
+				'meta_key'         => $is_variation ? '_sm_source_variation_id' : '_sm_source_product_id',
+				'meta_value'       => (int) $old_id,
+				'posts_per_page'   => 1,
+				'fields'           => 'ids',
+				'suppress_filters' => true,
+			) );
+			if ( ! empty( $by_src ) ) {
+				$found_src = (int) $by_src[0];
+				$this->mapper->set( $map_type, $old_id, $found_src );
+				return $found_src;
+			}
+		}
 		if ( '' !== (string) $sku && function_exists( 'wc_get_product_id_by_sku' ) ) {
 			$by_sku = (int) wc_get_product_id_by_sku( $sku );
 			if ( $by_sku > 0 ) {
-				$this->mapper->set( $map_type, $old_id, $by_sku );
-				return $by_sku;
+				$sku_pt = function_exists( 'get_post_type' ) ? (string) get_post_type( $by_sku ) : '';
+				if ( '' === $sku_pt || $sku_pt === $expected_ptype ) {
+					$this->mapper->set( $map_type, $old_id, $by_sku );
+					return $by_sku;
+				}
 			}
 		}
 		if ( ! $is_variation && '' !== trim( (string) $slug ) && function_exists( 'get_page_by_path' ) ) {
@@ -524,10 +637,16 @@ class SM_Importer {
 	 * Safely apply SEO metadata: remaps OpenGraph image & canonical URLs (MED-10)
 	 * and remaps primary category term IDs (MED-11).
 	 */
-	private function apply_seo_meta_safe( $post_id, $seo_meta, $remapper, $remap_urls ) {
-		$url_keys  = array( '_yoast_wpseo_canonical', '_yoast_wpseo_opengraph-image', 'rank_math_canonical_url', 'rank_math_facebook_image' );
+	private function apply_seo_meta_safe( $post_id, $seo_meta, $remapper, $remap_urls, $merge_only = false ) {
+		$url_keys  = array( '_yoast_wpseo_canonical', '_yoast_wpseo_opengraph-image', 'rank_math_canonical_url', 'rank_math_facebook_image', '_seopress_robots_canonical', '_aioseo_canonical_url' );
 		$term_keys = array( '_yoast_wpseo_primary_product_cat', '_yoast_wpseo_primary_category', 'rank_math_primary_product_cat', 'rank_math_primary_category' );
 		foreach ( (array) $seo_meta as $sk => $sv ) {
+			if ( SM_Meta_Filter::is_blocked_key( $sk ) ) {
+				continue;
+			}
+			if ( $merge_only && function_exists( 'get_post_meta' ) && ! $this->is_meta_empty( get_post_meta( $post_id, $sk, true ) ) ) {
+				continue;
+			}
 			$sv = SM_Security::safe_unserialize( $sv );
 			if ( in_array( $sk, $term_keys, true ) && is_numeric( $sv ) ) {
 				$nt = $this->mapper->get( 'term', (int) $sv );
@@ -640,13 +759,15 @@ class SM_Importer {
 					}
 					foreach ( $taxonomies as $tax => $slugs ) {
 						if ( ! empty( $slugs ) && function_exists( 'wp_set_object_terms' ) ) {
-							if ( strpos( (string) $tax, 'pa_' ) === 0 && function_exists( 'taxonomy_exists' ) && ! taxonomy_exists( $tax ) && function_exists( 'register_taxonomy' ) ) {
-								register_taxonomy( $tax, array( 'product' ), array( 'hierarchical' => false, 'show_ui' => false ) );
+							if ( function_exists( 'taxonomy_exists' ) && ! taxonomy_exists( $tax ) && function_exists( 'register_taxonomy' ) ) {
+								$is_pa = ( 0 === strpos( (string) $tax, 'pa_' ) );
+								register_taxonomy( $tax, array( 'product' ), array( 'public' => ! $is_pa, 'hierarchical' => ! $is_pa && 'product_tag' !== $tax, 'show_ui' => ! $is_pa ) );
 							}
 							$this->set_object_terms_safe( $new_id, $slugs, $tax );
 						}
 					}
 				}
+				$merge_only        = ( $is_update && 'merge_meta' === $this->conflict_policy );
 				$product_seo_batch = array();
 				if ( $import_seo && ! empty( $prod['seo_meta'] ) && is_array( $prod['seo_meta'] ) ) {
 					foreach ( $prod['seo_meta'] as $smk => $smv ) {
@@ -671,7 +792,7 @@ class SM_Importer {
 						}
 						continue;
 					}
-					if ( $is_update && 'merge_meta' === $this->conflict_policy && '' !== (string) get_post_meta( $new_id, $mk, true ) ) {
+					if ( $merge_only && ! $this->is_meta_empty( get_post_meta( $new_id, $mk, true ) ) ) {
 						continue;
 					}
 					$val = SM_Security::safe_unserialize( $mv );
@@ -688,11 +809,11 @@ class SM_Importer {
 					SM_Security::safe_update_meta( 'post', $new_id, $mk, $val );
 				}
 				if ( $import_seo && ! empty( $product_seo_batch ) ) {
-					$this->apply_seo_meta_safe( $new_id, $product_seo_batch, $remapper, $remap_urls );
+					$this->apply_seo_meta_safe( $new_id, $product_seo_batch, $remapper, $remap_urls, $merge_only );
 				}
 				if ( ! empty( $prod['thumbnail_id'] ) ) {
 					$new_thumb = $this->mapper->get( 'media', $prod['thumbnail_id'] );
-					if ( $new_thumb > 0 && ( ! $is_update || 'merge_meta' !== $this->conflict_policy || ! get_post_meta( $new_id, '_thumbnail_id', true ) ) ) {
+					if ( $new_thumb > 0 && ( ! $merge_only || $this->is_meta_empty( get_post_meta( $new_id, '_thumbnail_id', true ) ) ) ) {
 						update_post_meta( $new_id, '_thumbnail_id', $new_thumb );
 					}
 				}
@@ -704,15 +825,37 @@ class SM_Importer {
 							$new_gal[] = $ng;
 						}
 					}
-					if ( ! empty( $new_gal ) && ( ! $is_update || 'merge_meta' !== $this->conflict_policy || ! get_post_meta( $new_id, '_product_image_gallery', true ) ) ) {
+					if ( ! empty( $new_gal ) && ( ! $merge_only || $this->is_meta_empty( get_post_meta( $new_id, '_product_image_gallery', true ) ) ) ) {
 						update_post_meta( $new_id, '_product_image_gallery', implode( ',', $new_gal ) );
 					}
 				}
 				foreach ( (array) ( isset( $prod['variations'] ) ? $prod['variations'] : array() ) as $var ) {
 					$v_sku      = ! empty( $var['sku'] ) ? (string) $var['sku'] : ( isset( $var['meta']['_sku'] ) ? (string) $var['meta']['_sku'] : '' );
 					$existing_v = 0;
-					if ( '' !== $v_sku && function_exists( 'wc_get_product_id_by_sku' ) ) {
-						$existing_v = (int) wc_get_product_id_by_sku( $v_sku );
+					if ( ! empty( $var['old_id'] ) && function_exists( 'get_posts' ) ) {
+						$by_vsrc = get_posts( array(
+							'post_type'        => 'product_variation',
+							'post_status'      => array( 'publish', 'private' ),
+							'post_parent'      => $new_id,
+							'meta_key'         => '_sm_source_variation_id',
+							'meta_value'       => (int) $var['old_id'],
+							'posts_per_page'   => 1,
+							'fields'           => 'ids',
+							'suppress_filters' => true,
+						) );
+						if ( ! empty( $by_vsrc ) ) {
+							$existing_v = (int) $by_vsrc[0];
+						}
+					}
+					if ( $existing_v <= 0 && '' !== $v_sku && function_exists( 'wc_get_product_id_by_sku' ) ) {
+						$cand_v = (int) wc_get_product_id_by_sku( $v_sku );
+						if ( $cand_v > 0 ) {
+							$cand_pt  = function_exists( 'get_post_type' ) ? (string) get_post_type( $cand_v ) : '';
+							$cand_par = function_exists( 'wp_get_post_parent_id' ) ? (int) wp_get_post_parent_id( $cand_v ) : $new_id;
+							if ( ( '' === $cand_pt || 'product_variation' === $cand_pt ) && ( $cand_par <= 0 || $cand_par === $new_id ) ) {
+								$existing_v = $cand_v;
+							}
+						}
 					}
 					if ( $existing_v > 0 && 'skip' === $this->conflict_policy ) {
 						$this->mapper->set( 'variation', $var['old_id'], $existing_v );
@@ -720,6 +863,18 @@ class SM_Importer {
 					}
 					if ( $existing_v > 0 ) {
 						$vid = $existing_v;
+						if ( 'update' === $this->conflict_policy && function_exists( 'wp_update_post' ) ) {
+							$vupd = array(
+								'ID'          => $vid,
+								'post_title'  => sanitize_text_field( $var['post_title'] ),
+								'post_status' => SM_Security::sanitize_post_status( isset( $var['post_status'] ) ? $var['post_status'] : 'publish' ),
+								'menu_order'  => (int) $var['menu_order'],
+							);
+							if ( function_exists( 'wp_slash' ) ) {
+								$vupd = wp_slash( $vupd );
+							}
+							wp_update_post( $vupd );
+						}
 						$this->mapper->set( 'variation', $var['old_id'], $vid );
 					} else {
 						$var_args = array(
@@ -738,21 +893,22 @@ class SM_Importer {
 						}
 						$this->mapper->set( 'variation', $var['old_id'], $vid );
 						$this->track_created( 'variations', (int) $vid );
-						update_post_meta( $vid, '_sm_source_variation_id', (int) $var['old_id'] );
 						$stats['variations']++;
 					}
+					update_post_meta( $vid, '_sm_source_variation_id', (int) $var['old_id'] );
+					$v_merge = ( $existing_v > 0 && 'merge_meta' === $this->conflict_policy );
 					foreach ( (array) $var['meta'] as $vmk => $vmv ) {
 						if ( SM_Meta_Filter::is_blocked_key( $vmk ) ) {
 							continue;
 						}
 						if ( '_thumbnail_id' === $vmk ) {
 							$vt = $this->mapper->get( 'media', $vmv );
-							if ( $vt > 0 ) {
+							if ( $vt > 0 && ( ! $v_merge || $this->is_meta_empty( get_post_meta( $vid, '_thumbnail_id', true ) ) ) ) {
 								update_post_meta( $vid, '_thumbnail_id', $vt );
 							}
 							continue;
 						}
-						if ( $existing_v > 0 && 'merge_meta' === $this->conflict_policy && '' !== (string) get_post_meta( $vid, $vmk, true ) ) {
+						if ( $v_merge && ! $this->is_meta_empty( get_post_meta( $vid, $vmk, true ) ) ) {
 							continue;
 						}
 						$val = SM_Security::safe_unserialize( $vmv );
@@ -789,6 +945,9 @@ class SM_Importer {
 	public function apply_pending_product_relations( $pending_relations ) {
 		foreach ( (array) $pending_relations as $new_pid => $rel_map ) {
 			foreach ( (array) $rel_map as $meta_key => $old_ids ) {
+				if ( 'merge_meta' === $this->conflict_policy && function_exists( 'get_post_meta' ) && ! $this->is_meta_empty( get_post_meta( (int) $new_pid, $meta_key, true ) ) ) {
+					continue;
+				}
 				$remapped = array();
 				foreach ( (array) $old_ids as $oid ) {
 					$nid = $this->mapper->get( 'product', $oid );
@@ -910,7 +1069,7 @@ class SM_Importer {
 					$stats['created']++;
 				}
 				update_post_meta( $new_id, '_sm_source_post_id', (int) $post['old_id'] );
-				if ( ! empty( $post['post_parent'] ) && $mapped_parent <= 0 ) {
+				if ( ! empty( $post['post_parent'] ) && $mapped_parent <= 0 && ( ! $is_update || 'update' === $this->conflict_policy ) ) {
 					$pending_parents[ $new_id ] = (int) $post['post_parent'];
 				}
 				if ( ! empty( $post['permalink_path'] ) ) {
@@ -926,25 +1085,35 @@ class SM_Importer {
 					}
 					if ( ! empty( $post['custom_taxonomies'] ) && is_array( $post['custom_taxonomies'] ) ) {
 						foreach ( $post['custom_taxonomies'] as $ctx => $ct_slugs ) {
-							$this->set_object_terms_safe( $new_id, $ct_slugs, sanitize_key( (string) $ctx ) );
+							$ctx_key = sanitize_key( (string) $ctx );
+							if ( '' === $ctx_key ) {
+								continue;
+							}
+							if ( function_exists( 'taxonomy_exists' ) && ! taxonomy_exists( $ctx_key ) && function_exists( 'register_taxonomy' ) ) {
+								register_taxonomy( $ctx_key, array( 'post' ), array( 'public' => true, 'show_ui' => true, 'hierarchical' => false ) );
+							} elseif ( function_exists( 'register_taxonomy_for_object_type' ) ) {
+								register_taxonomy_for_object_type( $ctx_key, 'post' );
+							}
+							$this->set_object_terms_safe( $new_id, $ct_slugs, $ctx_key );
 						}
 					}
 				}
+				$post_merge = ( $is_update && 'merge_meta' === $this->conflict_policy );
 				if ( ! empty( $post['thumbnail_id'] ) ) {
 					$new_thumb = $this->mapper->get( 'media', $post['thumbnail_id'] );
-					if ( $new_thumb > 0 && ( ! $is_update || 'merge_meta' !== $this->conflict_policy || ! get_post_meta( $new_id, '_thumbnail_id', true ) ) ) {
+					if ( $new_thumb > 0 && ( ! $post_merge || $this->is_meta_empty( get_post_meta( $new_id, '_thumbnail_id', true ) ) ) ) {
 						update_post_meta( $new_id, '_thumbnail_id', $new_thumb );
 					}
 				}
 				if ( $import_seo && ! empty( $post['seo_meta'] ) ) {
-					$this->apply_seo_meta_safe( $new_id, $post['seo_meta'], $remapper, $remap_urls );
+					$this->apply_seo_meta_safe( $new_id, $post['seo_meta'], $remapper, $remap_urls, $post_merge );
 				}
 				if ( ! empty( $post['custom_meta'] ) && is_array( $post['custom_meta'] ) ) {
 					foreach ( $post['custom_meta'] as $cmk => $cmv ) {
 						if ( SM_Meta_Filter::is_blocked_key( $cmk ) ) {
 							continue;
 						}
-						if ( $is_update && 'merge_meta' === $this->conflict_policy && '' !== (string) get_post_meta( $new_id, $cmk, true ) ) {
+						if ( $post_merge && ! $this->is_meta_empty( get_post_meta( $new_id, $cmk, true ) ) ) {
 							continue;
 						}
 						$val = SM_Security::safe_unserialize( $cmv );
@@ -1011,9 +1180,10 @@ class SM_Importer {
 		if ( ! is_array( $existing ) ) {
 			$existing = array();
 		}
+		$builtin_pts = array( 'post', 'page', 'product' );
 		foreach ( (array) $cpt_schema as $cpt ) {
 			$slug = isset( $cpt['slug'] ) ? sanitize_key( (string) $cpt['slug'] ) : '';
-			if ( '' === $slug || ! SM_Meta_Scanner::is_allowed_cpt( $slug ) ) {
+			if ( '' === $slug || ( ! in_array( $slug, $builtin_pts, true ) && ! SM_Meta_Scanner::is_allowed_cpt( $slug ) ) ) {
 				continue;
 			}
 			if ( is_array( $selected_cpts ) && ! in_array( $slug, $selected_cpts, true ) ) {
@@ -1022,11 +1192,28 @@ class SM_Importer {
 			$prev_label = ( isset( $existing[ $slug ]['label'] ) && '' !== (string) $existing[ $slug ]['label'] ) ? (string) $existing[ $slug ]['label'] : '';
 			$cand_label = ! empty( $cpt['label'] ) ? sanitize_text_field( (string) $cpt['label'] ) : '';
 			$new_label  = ( '' !== $cand_label && $cand_label !== $slug ) ? $cand_label : ( '' !== $prev_label ? $prev_label : $slug );
+			$merged_tx  = array();
+			if ( isset( $existing[ $slug ]['taxonomies'] ) && is_array( $existing[ $slug ]['taxonomies'] ) ) {
+				foreach ( $existing[ $slug ]['taxonomies'] as $etx ) {
+					$eslug = isset( $etx['slug'] ) ? sanitize_key( (string) $etx['slug'] ) : '';
+					if ( '' !== $eslug ) {
+						$merged_tx[ $eslug ] = $etx;
+					}
+				}
+			}
+			if ( isset( $cpt['taxonomies'] ) && is_array( $cpt['taxonomies'] ) ) {
+				foreach ( $cpt['taxonomies'] as $ntx ) {
+					$nslug = isset( $ntx['slug'] ) ? sanitize_key( (string) $ntx['slug'] ) : '';
+					if ( '' !== $nslug ) {
+						$merged_tx[ $nslug ] = $ntx;
+					}
+				}
+			}
 			$existing[ $slug ] = array(
 				'slug'         => $slug,
 				'label'        => $new_label,
-				'hierarchical' => ! empty( $cpt['hierarchical'] ),
-				'taxonomies'   => isset( $cpt['taxonomies'] ) && is_array( $cpt['taxonomies'] ) ? $cpt['taxonomies'] : array(),
+				'hierarchical' => ! empty( $cpt['hierarchical'] ) || ! empty( $existing[ $slug ]['hierarchical'] ),
+				'taxonomies'   => array_values( $merged_tx ),
 			);
 		}
 		update_option( 'sm_imported_cpt_schema', $existing, false );
@@ -1052,7 +1239,7 @@ class SM_Importer {
 			$registered_cpts[] = $slug;
 			if ( function_exists( 'post_type_exists' ) && function_exists( 'register_post_type' ) && ! post_type_exists( $slug ) ) {
 				register_post_type( $slug, array(
-					'label'        => ! empty( $cpt['label'] ) ? (string) $cpt['label'] : $slug,
+					'label'        => ! empty( $cpt['label'] ) ? sanitize_text_field( wp_strip_all_tags( (string) $cpt['label'] ) ) : $slug,
 					'public'       => true,
 					'show_ui'      => true,
 					'show_in_menu' => true,
@@ -1063,13 +1250,13 @@ class SM_Importer {
 			}
 			foreach ( (array) ( isset( $cpt['taxonomies'] ) ? $cpt['taxonomies'] : array() ) as $tx ) {
 				$tx_slug = isset( $tx['slug'] ) ? sanitize_key( (string) $tx['slug'] ) : '';
-				if ( '' === $tx_slug ) {
+				if ( '' === $tx_slug || in_array( $tx_slug, SM_Meta_Scanner::EXCLUDED_CPT_TAXONOMIES, true ) ) {
 					continue;
 				}
 				$allowed_taxes[] = $tx_slug;
 				if ( function_exists( 'taxonomy_exists' ) && function_exists( 'register_taxonomy' ) && ! taxonomy_exists( $tx_slug ) ) {
 					register_taxonomy( $tx_slug, $slug, array(
-						'label'             => ! empty( $tx['label'] ) ? (string) $tx['label'] : $tx_slug,
+						'label'             => ! empty( $tx['label'] ) ? sanitize_text_field( wp_strip_all_tags( (string) $tx['label'] ) ) : $tx_slug,
 						'public'            => true,
 						'show_ui'           => true,
 						'show_admin_column' => true,
@@ -1082,11 +1269,11 @@ class SM_Importer {
 			}
 		}
 
-		// Fallback: if terms exist in cpt_taxonomies.json for a taxonomy not listed in schema, register it too
-		if ( ! empty( $registered_cpts ) && ! empty( $cpt_terms_fallback ) ) {
+		// Fallback: only bind taxonomies absent from schema when all CPTs are imported or schema was empty.
+		if ( ! empty( $registered_cpts ) && ! empty( $cpt_terms_fallback ) && ( null === $selected_cpts || empty( $cpt_schema ) ) ) {
 			foreach ( (array) $cpt_terms_fallback as $t ) {
 				$tx_slug = isset( $t['taxonomy'] ) ? sanitize_key( (string) $t['taxonomy'] ) : '';
-				if ( '' === $tx_slug || in_array( $tx_slug, $allowed_taxes, true ) ) {
+				if ( '' === $tx_slug || in_array( $tx_slug, $allowed_taxes, true ) || in_array( $tx_slug, SM_Meta_Scanner::EXCLUDED_CPT_TAXONOMIES, true ) ) {
 					continue;
 				}
 				if ( empty( $allowed_taxes ) || ( function_exists( 'taxonomy_exists' ) && taxonomy_exists( $tx_slug ) ) ) {
@@ -1110,13 +1297,13 @@ class SM_Importer {
 	 */
 	public function import_cpt_taxonomies( $terms, $allowed_taxonomies, $remapper, $dry_run = false, $features = array(), &$errors = array() ) {
 		$count = 0;
-		if ( empty( $terms ) ) {
+		if ( empty( $terms ) || ( is_array( $allowed_taxonomies ) && empty( $allowed_taxonomies ) ) ) {
 			return $count;
 		}
 		$remap_urls = ! isset( $features['remap_urls'] ) || ! empty( $features['remap_urls'] );
 		foreach ( self::sort_terms_hierarchically( $terms ) as $t ) {
 			$tax = isset( $t['taxonomy'] ) ? sanitize_key( (string) $t['taxonomy'] ) : '';
-			if ( '' === $tax || ( ! empty( $allowed_taxonomies ) && ! in_array( $tax, $allowed_taxonomies, true ) ) ) {
+			if ( '' === $tax || ( is_array( $allowed_taxonomies ) && ! in_array( $tax, $allowed_taxonomies, true ) ) ) {
 				continue;
 			}
 			if ( $dry_run ) {
@@ -1126,10 +1313,11 @@ class SM_Importer {
 			if ( ! function_exists( 'wp_insert_term' ) ) {
 				continue;
 			}
-			$decoded_slug = $this->safe_slug( isset( $t['slug'] ) ? $t['slug'] : '' );
-			$parent_new   = ! empty( $t['parent'] ) ? $this->mapper->get( 'cpt_term', $t['parent'] ) : 0;
-			$term_id      = 0;
-			$inserted     = wp_insert_term( $t['name'], $tax, array(
+			$decoded_slug      = $this->safe_slug( isset( $t['slug'] ) ? $t['slug'] : '' );
+			$parent_new        = ! empty( $t['parent'] ) ? $this->mapper->get( 'cpt_term', $t['parent'] ) : 0;
+			$term_id           = 0;
+			$was_existing_term = false;
+			$inserted          = wp_insert_term( $t['name'], $tax, array(
 				'slug'        => $decoded_slug,
 				'parent'      => $parent_new,
 				'description' => $remap_urls ? $remapper->remap_content( $t['description'] ) : $t['description'],
@@ -1138,7 +1326,8 @@ class SM_Importer {
 				$term_id = (int) $inserted['term_id'];
 				$this->track_created( 'terms', array( 'term_id' => $term_id, 'taxonomy' => $tax ) );
 			} elseif ( is_wp_error( $inserted ) && 'term_exists' === $inserted->get_error_code() ) {
-				$err_data = $inserted->get_error_data();
+				$was_existing_term = true;
+				$err_data          = $inserted->get_error_data();
 				if ( is_numeric( $err_data ) && (int) $err_data > 0 ) {
 					$term_id = (int) $err_data;
 				} elseif ( function_exists( 'get_term_by' ) ) {
@@ -1150,6 +1339,13 @@ class SM_Importer {
 						$term_id = (int) $existing_term->term_id;
 					}
 				}
+				if ( $term_id > 0 && 'update' === $this->conflict_policy && function_exists( 'wp_update_term' ) ) {
+					wp_update_term( $term_id, $tax, array(
+						'name'        => $t['name'],
+						'parent'      => $parent_new !== $term_id ? $parent_new : 0,
+						'description' => $remap_urls ? $remapper->remap_content( $t['description'] ) : $t['description'],
+					) );
+				}
 			} elseif ( is_wp_error( $inserted ) ) {
 				$msg = sprintf( 'خطا در ایجاد ترم [%s] در تاکسونومی [%s]: %s', (string) $t['name'], $tax, $inserted->get_error_message() );
 				if ( count( $errors ) < 50 ) {
@@ -1160,15 +1356,23 @@ class SM_Importer {
 			if ( $term_id > 0 ) {
 				$this->mapper->set( 'cpt_term', $t['old_id'], $term_id );
 				$this->mapper->set( 'term', $t['old_id'], $term_id );
+				if ( $was_existing_term && 'skip' === $this->conflict_policy ) {
+					$count++;
+					continue;
+				}
+				$t_merge = ( $was_existing_term && 'merge_meta' === $this->conflict_policy );
 				if ( ! empty( $t['thumbnail_id'] ) && function_exists( 'update_term_meta' ) ) {
 					$nt = $this->mapper->get( 'media', $t['thumbnail_id'] );
-					if ( $nt > 0 ) {
+					if ( $nt > 0 && ( ! $t_merge || $this->is_meta_empty( get_term_meta( $term_id, 'thumbnail_id', true ) ) ) ) {
 						update_term_meta( $term_id, 'thumbnail_id', $nt );
 					}
 				}
 				if ( ! empty( $t['custom_meta'] ) && is_array( $t['custom_meta'] ) ) {
 					foreach ( $t['custom_meta'] as $tmk => $tmv ) {
 						if ( SM_Meta_Filter::is_blocked_key( $tmk ) ) {
+							continue;
+						}
+						if ( $t_merge && function_exists( 'get_term_meta' ) && ! $this->is_meta_empty( get_term_meta( $term_id, $tmk, true ) ) ) {
 							continue;
 						}
 						$val = SM_Security::safe_unserialize( $tmv );
@@ -1324,7 +1528,7 @@ class SM_Importer {
 					$this->track_post_redirect( $post['permalink_path'], $new_id, $ptype );
 				}
 
-				if ( ! empty( $post['post_parent'] ) ) {
+				if ( ! empty( $post['post_parent'] ) && ( ! $is_update || 'update' === $this->conflict_policy ) ) {
 					$pending_parents[ $new_id ] = array(
 						'post_type'     => $ptype,
 						'old_parent_id' => (int) $post['post_parent'],
@@ -1332,7 +1536,7 @@ class SM_Importer {
 				}
 
 				// Attach taxonomies using mapped integer term_ids (required for hierarchical taxonomies & Persian slugs!)
-				if ( function_exists( 'wp_set_object_terms' ) ) {
+				if ( ( ! $is_update || 'update' === $this->conflict_policy ) && function_exists( 'wp_set_object_terms' ) ) {
 					$tax_id_map = isset( $post['taxonomy_term_ids'] ) && is_array( $post['taxonomy_term_ids'] ) ? $post['taxonomy_term_ids'] : array();
 					$tax_sl_map = isset( $post['taxonomies'] ) && is_array( $post['taxonomies'] ) ? $post['taxonomies'] : array();
 					$all_post_taxes = array_unique( array_merge( array_keys( $tax_id_map ), array_keys( $tax_sl_map ) ) );
@@ -1391,20 +1595,29 @@ class SM_Importer {
 					}
 				}
 
+				$cpt_merge = ( $is_update && 'merge_meta' === $this->conflict_policy );
+				if ( ! empty( $post['page_template'] ) && 'default' !== $post['page_template'] ) {
+					if ( ! $cpt_merge || $this->is_meta_empty( get_post_meta( $new_id, '_wp_page_template', true ) ) ) {
+						SM_Security::safe_update_meta( 'post', $new_id, '_wp_page_template', sanitize_text_field( (string) $post['page_template'] ) );
+					}
+				}
 				if ( ! empty( $post['thumbnail_id'] ) ) {
 					$new_thumb = $this->mapper->get( 'media', $post['thumbnail_id'] );
-					if ( $new_thumb > 0 ) {
+					if ( $new_thumb > 0 && ( ! $cpt_merge || $this->is_meta_empty( get_post_meta( $new_id, '_thumbnail_id', true ) ) ) ) {
 						update_post_meta( $new_id, '_thumbnail_id', $new_thumb );
 					}
 				}
 
 				if ( $import_seo && ! empty( $post['seo_meta'] ) ) {
-					$this->apply_seo_meta_safe( $new_id, $post['seo_meta'], $remapper, $remap_urls );
+					$this->apply_seo_meta_safe( $new_id, $post['seo_meta'], $remapper, $remap_urls, $cpt_merge );
 				}
 
 				if ( ! empty( $post['custom_meta'] ) && is_array( $post['custom_meta'] ) ) {
 					foreach ( $post['custom_meta'] as $cmk => $cmv ) {
 						if ( SM_Meta_Filter::is_blocked_key( $cmk ) ) {
+							continue;
+						}
+						if ( $cpt_merge && ! $this->is_meta_empty( get_post_meta( $new_id, $cmk, true ) ) ) {
 							continue;
 						}
 						$val = SM_Security::safe_unserialize( $cmv );
@@ -1432,6 +1645,12 @@ class SM_Importer {
 			$ptype         = isset( $info['post_type'] ) ? $info['post_type'] : '';
 			$old_parent_id = isset( $info['old_parent_id'] ) ? (int) $info['old_parent_id'] : 0;
 			$new_parent_id = $this->mapper->get( 'cpt_' . $ptype, $old_parent_id );
+			if ( $new_parent_id <= 0 ) {
+				$new_parent_id = $this->mapper->get( 'post', $old_parent_id );
+			}
+			if ( $new_parent_id <= 0 ) {
+				$new_parent_id = $this->mapper->get( 'page', $old_parent_id );
+			}
 			if ( $new_parent_id > 0 && $new_parent_id !== (int) $new_id ) {
 				wp_update_post( array(
 					'ID'          => (int) $new_id,
@@ -1445,17 +1664,58 @@ class SM_Importer {
 	/**
 	 * Import WordPress Pages with hierarchy (2nd-pass post_parent), _wp_page_template, SEO, and custom meta (WP-01).
 	 */
+	/**
+	 * Topologically sort pages so parent pages always precede their descendants.
+	 */
+	public static function sort_pages_hierarchically( $pages ) {
+		$pages_arr = array_values( (array) $pages );
+		if ( count( $pages_arr ) <= 1 ) {
+			return $pages_arr;
+		}
+		$by_oid = array();
+		foreach ( $pages_arr as $pg_item ) {
+			if ( isset( $pg_item['old_id'] ) ) {
+				$by_oid[ (int) $pg_item['old_id'] ] = $pg_item;
+			}
+		}
+		$depth_cache = array();
+		$get_pdepth  = function ( $id ) use ( &$by_oid, &$depth_cache, &$get_pdepth ) {
+			if ( isset( $depth_cache[ $id ] ) ) {
+				return $depth_cache[ $id ];
+			}
+			$d       = 0;
+			$curr    = $id;
+			$visited = array();
+			while ( isset( $by_oid[ $curr ] ) && ! empty( $by_oid[ $curr ]['post_parent'] ) && ! isset( $visited[ $curr ] ) ) {
+				$visited[ $curr ] = true;
+				$curr             = (int) $by_oid[ $curr ]['post_parent'];
+				$d++;
+			}
+			$depth_cache[ $id ] = $d;
+			return $d;
+		};
+		usort( $pages_arr, function ( $a, $b ) use ( $get_pdepth ) {
+			$ida = isset( $a['old_id'] ) ? (int) $a['old_id'] : 0;
+			$idb = isset( $b['old_id'] ) ? (int) $b['old_id'] : 0;
+			$da  = $get_pdepth( $ida );
+			$db  = $get_pdepth( $idb );
+			return $da === $db ? ( $ida <=> $idb ) : ( $da <=> $db );
+		} );
+		return $pages_arr;
+	}
+
 	public function import_pages( $pages, $remapper, $fallback_author = 1, $dry_run = false, $features = array(), &$pending_parents = array() ) {
 		$stats      = array( 'created' => 0, 'updated' => 0, 'skipped' => 0 );
 		$remap_urls = ! isset( $features['remap_urls'] ) || ! empty( $features['remap_urls'] );
 		$import_seo = ! isset( $features['seo_meta'] ) || ! empty( $features['seo_meta'] );
+		$pages_arr  = self::sort_pages_hierarchically( $pages );
 
 		if ( function_exists( 'add_filter' ) ) {
 			add_filter( 'wp_revisions_to_keep', '__return_zero', 999 );
 			add_filter( 'wp_insert_post_empty_content', '__return_false', 999 );
 		}
 		try {
-			foreach ( (array) $pages as $page ) {
+			foreach ( $pages_arr as $page ) {
 				$raw_slug     = isset( $page['post_name'] ) ? trim( (string) $page['post_name'] ) : '';
 				$decoded_slug = '' !== $raw_slug ? $this->safe_slug( $raw_slug ) : '';
 				$existing_id  = 0;
@@ -1474,18 +1734,21 @@ class SM_Importer {
 					}
 				}
 				if ( $existing_id <= 0 && '' !== $decoded_slug && function_exists( 'get_posts' ) ) {
-					$mapped_parent = ! empty( $page['post_parent'] ) ? $this->mapper->get( 'page', (int) $page['post_parent'] ) : 0;
-					$by_name = get_posts( array(
-						'post_type'        => 'page',
-						'post_status'      => 'any',
-						'name'             => $decoded_slug,
-						'post_parent'      => $mapped_parent,
-						'posts_per_page'   => 1,
-						'fields'           => 'ids',
-						'suppress_filters' => true,
-					) );
-					if ( ! empty( $by_name ) ) {
-						$existing_id = (int) $by_name[0];
+					$old_parent    = ! empty( $page['post_parent'] ) ? (int) $page['post_parent'] : 0;
+					$mapped_parent = $old_parent > 0 ? $this->mapper->get( 'page', $old_parent ) : 0;
+					if ( 0 === $old_parent || $mapped_parent > 0 ) {
+						$by_name = get_posts( array(
+							'post_type'        => 'page',
+							'post_status'      => 'any',
+							'name'             => $decoded_slug,
+							'post_parent'      => $mapped_parent,
+							'posts_per_page'   => 1,
+							'fields'           => 'ids',
+							'suppress_filters' => true,
+						) );
+						if ( ! empty( $by_name ) ) {
+							$existing_id = (int) $by_name[0];
+						}
 					}
 				}
 				if ( $existing_id > 0 && 'skip' === $this->conflict_policy ) {
@@ -1557,24 +1820,30 @@ class SM_Importer {
 					$this->track_post_redirect( $page['permalink_path'], $new_id, 'page' );
 				}
 
-				if ( ! empty( $page['post_parent'] ) ) {
+				if ( ! empty( $page['post_parent'] ) && ( ! $is_update || 'update' === $this->conflict_policy ) ) {
 					$pending_parents[ $new_id ] = (int) $page['post_parent'];
 				}
+				$page_merge = ( $is_update && 'merge_meta' === $this->conflict_policy );
 				if ( ! empty( $page['page_template'] ) && 'default' !== $page['page_template'] ) {
-					SM_Security::safe_update_meta( 'post', $new_id, '_wp_page_template', sanitize_text_field( (string) $page['page_template'] ) );
+					if ( ! $page_merge || $this->is_meta_empty( get_post_meta( $new_id, '_wp_page_template', true ) ) ) {
+						SM_Security::safe_update_meta( 'post', $new_id, '_wp_page_template', sanitize_text_field( (string) $page['page_template'] ) );
+					}
 				}
 				if ( ! empty( $page['thumbnail_id'] ) ) {
 					$nt = $this->mapper->get( 'media', $page['thumbnail_id'] );
-					if ( $nt > 0 ) {
+					if ( $nt > 0 && ( ! $page_merge || $this->is_meta_empty( get_post_meta( $new_id, '_thumbnail_id', true ) ) ) ) {
 						update_post_meta( $new_id, '_thumbnail_id', $nt );
 					}
 				}
 				if ( $import_seo && ! empty( $page['seo_meta'] ) ) {
-					$this->apply_seo_meta_safe( $new_id, $page['seo_meta'], $remapper, $remap_urls );
+					$this->apply_seo_meta_safe( $new_id, $page['seo_meta'], $remapper, $remap_urls, $page_merge );
 				}
 				if ( ! empty( $page['custom_meta'] ) && is_array( $page['custom_meta'] ) ) {
 					foreach ( $page['custom_meta'] as $cmk => $cmv ) {
 						if ( SM_Meta_Filter::is_blocked_key( $cmk ) ) {
+							continue;
+						}
+						if ( $page_merge && ! $this->is_meta_empty( get_post_meta( $new_id, $cmk, true ) ) ) {
 							continue;
 						}
 						$val = SM_Security::safe_unserialize( $cmv );
@@ -1642,8 +1911,9 @@ class SM_Importer {
 	/**
 	 * Import approved article comments with nested parent hierarchy (WP-02).
 	 */
-	public function import_post_comments( $comments, $dry_run = false ) {
+	public function import_post_comments( $comments, $dry_run = false, &$skipped = 0 ) {
 		$created = 0;
+		$skipped = 0;
 		if ( empty( $comments ) ) {
 			return $created;
 		}
@@ -1661,6 +1931,7 @@ class SM_Importer {
 				if ( ! empty( $dup_ids ) ) {
 					// dup_comment_mapped: record existing comment ID in mapper so replies link cleanly on re-import
 					$this->mapper->set( 'comment', (int) $c['old_id'], (int) $dup_ids[0] );
+					$skipped++;
 					continue;
 				}
 			}
@@ -1672,7 +1943,22 @@ class SM_Importer {
 				$c = SM_Crypto::anonymize_comment_record( $c );
 			}
 			$pid = $this->mapper->get( 'post', (int) $c['post_old_id'] );
+			if ( $pid <= 0 && ! empty( $c['post_old_id'] ) && function_exists( 'get_posts' ) ) {
+				$pf = get_posts( array(
+					'post_type'        => 'any',
+					'post_status'      => 'any',
+					'meta_key'         => '_sm_source_post_id',
+					'meta_value'       => (int) $c['post_old_id'],
+					'posts_per_page'   => 1,
+					'fields'           => 'ids',
+					'suppress_filters' => true,
+				) );
+				if ( ! empty( $pf ) ) {
+					$pid = (int) $pf[0];
+				}
+			}
 			if ( $pid <= 0 ) {
+				$this->logger->warning( 'Comment skipped because parent post was not found', array( 'old_comment_id' => isset( $c['old_id'] ) ? (int) $c['old_id'] : 0, 'post_old_id' => isset( $c['post_old_id'] ) ? (int) $c['post_old_id'] : 0 ) );
 				continue;
 			}
 			$parent_id = ! empty( $c['parent_old_id'] ) ? $this->mapper->get( 'comment', (int) $c['parent_old_id'] ) : 0;
@@ -1710,11 +1996,7 @@ class SM_Importer {
 		$mobile = ! empty( $ord['customer_mobile'] ) ? $ord['customer_mobile'] : ( isset( $ord['billing']['phone'] ) ? $ord['billing']['phone'] : '' );
 		$found  = $this->find_existing_user_by_business_key( $email, $mobile );
 		if ( $found ) {
-			$found_roles = isset( $found->roles ) ? (array) $found->roles : array();
-			if ( ! empty( array_intersect( $found_roles, SM_Security::FORBIDDEN_DEFAULT_ROLES ) ) ) {
-				return 0;
-			}
-			if ( ! empty( $found->ID ) && function_exists( 'is_multisite' ) && is_multisite() && function_exists( 'is_super_admin' ) && is_super_admin( $found->ID ) ) {
+			if ( SM_Security::is_privileged_user( $found ) ) {
 				return 0;
 			}
 			return (int) $found->ID;
@@ -1750,13 +2032,15 @@ class SM_Importer {
 					continue;
 				}
 			}
-			$nid = wp_insert_comment( array(
+			$ndate     = ( ! empty( $note['date'] ) && strpos( (string) $note['date'], '0000-00-00' ) !== 0 ) ? (string) $note['date'] : gmdate( 'Y-m-d H:i:s' );
+			$ndate_gmt = ( ! empty( $note['date_gmt'] ) && strpos( (string) $note['date_gmt'], '0000-00-00' ) !== 0 ) ? (string) $note['date_gmt'] : $ndate;
+			$nid       = wp_insert_comment( array(
 				'comment_post_ID'      => (int) $new_order_id,
 				'comment_author'       => sanitize_text_field( ! empty( $note['author'] ) ? $note['author'] : 'WooCommerce' ),
-				'comment_author_email' => sanitize_email( $note['author_email'] ),
+				'comment_author_email' => sanitize_email( isset( $note['author_email'] ) ? $note['author_email'] : '' ),
 				'comment_content'      => function_exists( 'wp_kses_post' ) ? wp_kses_post( $note['content'] ) : sanitize_text_field( $note['content'] ),
-				'comment_date'         => $note['date'],
-				'comment_date_gmt'     => ! empty( $note['date_gmt'] ) ? $note['date_gmt'] : $note['date'],
+				'comment_date'         => $ndate,
+				'comment_date_gmt'     => $ndate_gmt,
 				'comment_approved'     => 1,
 				'comment_type'         => 'order_note',
 				'comment_agent'        => 'WooCommerce',
@@ -1778,11 +2062,12 @@ class SM_Importer {
 			return $stats;
 		}
 
-		$include_guests  = ! isset( $features['guest_orders'] ) || ! empty( $features['guest_orders'] );
-		$include_gw_meta = ! isset( $features['gateway_tracking_meta'] ) || ! empty( $features['gateway_tracking_meta'] );
-		$include_notes   = ! isset( $features['order_notes'] ) || ! empty( $features['order_notes'] );
-		$include_refunds = ! isset( $features['refunds'] ) || ! empty( $features['refunds'] );
-		$protect_stock   = ! isset( $features['protect_stock'] ) || ! empty( $features['protect_stock'] );
+		$include_guests       = ! isset( $features['guest_orders'] ) || ! empty( $features['guest_orders'] );
+		$include_gw_meta      = ! isset( $features['gateway_tracking_meta'] ) || ! empty( $features['gateway_tracking_meta'] );
+		$include_notes        = ! isset( $features['order_notes'] ) || ! empty( $features['order_notes'] );
+		$include_refunds      = ! isset( $features['refunds'] ) || ! empty( $features['refunds'] );
+		$protect_stock        = ! isset( $features['protect_stock'] ) || ! empty( $features['protect_stock'] );
+		$non_reduced_statuses = array( 'pending', 'failed', 'cancelled', 'refunded', 'checkout-draft' );
 
 		$suppressed_hooks = array(
 			'woocommerce_email_enabled_new_order',
@@ -1790,16 +2075,37 @@ class SM_Importer {
 			'woocommerce_email_enabled_customer_completed_order',
 			'woocommerce_email_enabled_customer_on_hold_order',
 			'woocommerce_email_enabled_cancelled_order',
+			'woocommerce_email_enabled_failed_order',
+			'woocommerce_email_enabled_customer_failed_order',
 			'woocommerce_email_enabled_customer_note',
 			'woocommerce_email_enabled_customer_refunded_order',
 		);
 		if ( $protect_stock ) {
 			$suppressed_hooks[] = 'woocommerce_can_reduce_order_stock';
+			$suppressed_hooks[] = 'woocommerce_can_restore_order_stock';
 		}
 
+		$coupon_hooks_detached = array();
+		$coupon_hook_names     = array(
+			'woocommerce_order_status_pending',
+			'woocommerce_order_status_completed',
+			'woocommerce_order_status_processing',
+			'woocommerce_order_status_on-hold',
+			'woocommerce_order_status_cancelled',
+		);
 		if ( function_exists( 'add_filter' ) ) {
 			foreach ( $suppressed_hooks as $hook ) {
 				add_filter( $hook, '__return_false', 999 );
+			}
+		}
+		if ( function_exists( 'has_action' ) && function_exists( 'remove_action' ) ) {
+			foreach ( $coupon_hook_names as $chk ) {
+				$prio = has_action( $chk, 'wc_update_coupon_usage_counts' );
+				if ( false !== $prio ) {
+					$prio_int = true === $prio ? 10 : (int) $prio;
+					remove_action( $chk, 'wc_update_coupon_usage_counts', $prio_int );
+					$coupon_hooks_detached[ $chk ] = $prio_int;
+				}
 			}
 		}
 		if ( function_exists( 'wp_defer_comment_counting' ) ) {
@@ -1810,263 +2116,356 @@ class SM_Importer {
 
 		try {
 			foreach ( (array) $orders as $ord ) {
-				if ( $this->anonymize_pii ) {
-					$ord = SM_Crypto::anonymize_order_record( $ord );
-				}
-				if ( 0 === (int) $ord['customer_id'] && ! $include_guests ) {
-					$stats['skipped']++;
-					continue;
-				}
-				$order_number = ! empty( $ord['order_number'] ) ? (string) $ord['order_number'] : (string) $ord['old_id'];
-
-				if ( function_exists( 'wc_get_orders' ) ) {
-					$existing = wc_get_orders( array(
-						'limit'      => 1,
-						'return'     => 'ids',
-						'meta_query' => array(
-							'relation' => 'OR',
-							array( 'key' => '_sm_source_order_number', 'value' => $order_number ),
-							array( 'key' => '_sm_source_order_id', 'value' => (int) $ord['old_id'] ),
-						),
-					) );
-					if ( ! empty( $existing ) ) {
-						$this->mapper->set( 'order', $ord['old_id'], $existing[0] );
+				try {
+					if ( $this->anonymize_pii ) {
+						$ord = SM_Crypto::anonymize_order_record( $ord );
+					}
+					if ( 0 === (int) $ord['customer_id'] && ! $include_guests ) {
 						$stats['skipped']++;
 						continue;
 					}
-				}
-				if ( $dry_run ) {
-					$stats['created']++;
-					continue;
-				}
+					$order_number = ! empty( $ord['order_number'] ) ? (string) $ord['order_number'] : (string) $ord['old_id'];
 
-				$new_customer_id = $this->resolve_order_customer_id( $ord );
-				// BUG-05 fix: Normalize status by stripping leading wc- prefix
-				$clean_status    = preg_replace( '/^wc-/', '', strtolower( (string) $ord['status'] ) );
-				$order           = wc_create_order( array(
-					'customer_id' => $new_customer_id,
-					'status'      => '' !== $clean_status ? $clean_status : 'pending',
-				) );
-				if ( is_wp_error( $order ) ) {
-					continue;
-				}
-				if ( ! empty( $ord['billing'] ) ) {
-					$order->set_address( $ord['billing'], 'billing' );
-				}
-				if ( ! empty( $ord['shipping'] ) ) {
-					$order->set_address( $ord['shipping'], 'shipping' );
-				}
-				if ( ! empty( $ord['currency'] ) ) {
-					$order->set_currency( $ord['currency'] );
-				}
-				if ( ! empty( $ord['order_key'] ) && method_exists( $order, 'set_order_key' ) ) {
-					$order->set_order_key( sanitize_text_field( (string) $ord['order_key'] ) );
-				}
-				if ( isset( $ord['prices_include_tax'] ) && method_exists( $order, 'set_prices_include_tax' ) ) {
-					$order->set_prices_include_tax( (bool) $ord['prices_include_tax'] );
-				}
-				// BUG-25 fix: Guard invalid 0000-00-00 dates
-				if ( ! empty( $ord['date_created'] ) && strpos( (string) $ord['date_created'], '0000-00-00' ) !== 0 ) {
-					try { $order->set_date_created( $ord['date_created'] ); } catch ( Throwable $e ) {}
-				}
-				if ( ! empty( $ord['date_paid'] ) && strpos( (string) $ord['date_paid'], '0000-00-00' ) !== 0 && method_exists( $order, 'set_date_paid' ) ) {
-					try { $order->set_date_paid( $ord['date_paid'] ); } catch ( Throwable $e ) {}
-				}
-				if ( ! empty( $ord['date_completed'] ) && strpos( (string) $ord['date_completed'], '0000-00-00' ) !== 0 && method_exists( $order, 'set_date_completed' ) ) {
-					try { $order->set_date_completed( $ord['date_completed'] ); } catch ( Throwable $e ) {}
-				}
-				if ( $include_gw_meta && ! empty( $ord['transaction_id'] ) && method_exists( $order, 'set_transaction_id' ) ) {
-					$order->set_transaction_id( $ord['transaction_id'] );
-				}
-				if ( ! empty( $ord['customer_ip'] ) && method_exists( $order, 'set_customer_ip_address' ) ) {
-					$order->set_customer_ip_address( $ord['customer_ip'] );
-				}
-				if ( ! empty( $ord['customer_user_agent'] ) && method_exists( $order, 'set_customer_user_agent' ) ) {
-					$order->set_customer_user_agent( $ord['customer_user_agent'] );
-				}
-				if ( ! empty( $ord['payment_method'] ) ) {
-					$order->set_payment_method( $ord['payment_method'] );
-				}
-				if ( ! empty( $ord['payment_title'] ) ) {
-					$order->set_payment_method_title( $ord['payment_title'] );
-				}
-				if ( ! empty( $ord['customer_note'] ) ) {
-					$order->set_customer_note( $ord['customer_note'] );
-				}
-				foreach ( (array) $ord['items'] as $it ) {
-					$item   = new WC_Order_Item_Product();
-					$it_sku = isset( $it['sku'] ) ? (string) $it['sku'] : '';
-					$vid    = ! empty( $it['variation_id'] ) ? $this->resolve_product_id_by_business_key( $it['variation_id'], $it_sku, '', true ) : 0;
-					$pid    = $this->resolve_product_id_by_business_key( $it['product_id'], $vid > 0 ? '' : $it_sku, '', false );
-					if ( $pid > 0 && function_exists( 'get_post_type' ) && 'product_variation' === get_post_type( $pid ) && function_exists( 'wp_get_post_parent_id' ) ) {
-						$parent_pid = (int) wp_get_post_parent_id( $pid );
-						if ( $vid <= 0 ) {
-							$vid = $pid;
-						}
-						if ( $parent_pid > 0 ) {
-							$pid = $parent_pid;
-						}
-					} elseif ( $pid <= 0 && $vid > 0 && function_exists( 'wp_get_post_parent_id' ) ) {
-						$pid = (int) wp_get_post_parent_id( $vid );
-					}
-
-					$item->set_name( $it['name'] );
-					$item->set_product_id( $pid );
-					$item->set_variation_id( $vid );
-					$item->set_quantity( (int) $it['quantity'] );
-					$item->set_subtotal( $it['subtotal'] );
-					if ( isset( $it['subtotal_tax'] ) && method_exists( $item, 'set_subtotal_tax' ) ) {
-						$item->set_subtotal_tax( $it['subtotal_tax'] );
-					}
-					$item->set_total( $it['total'] );
-					if ( isset( $it['total_tax'] ) && method_exists( $item, 'set_total_tax' ) ) {
-						$item->set_total_tax( $it['total_tax'] );
-					}
-					if ( ! empty( $it['meta'] ) && is_array( $it['meta'] ) && method_exists( $item, 'add_meta_data' ) ) {
-						foreach ( $it['meta'] as $imk => $imv ) {
-							$item->add_meta_data( $imk, $imv, true );
-						}
-					}
-					$order->add_item( $item );
-				}
-				if ( class_exists( 'WC_Order_Item_Shipping' ) ) {
-					foreach ( (array) $ord['shipping_items'] as $sh ) {
-						$ship = new WC_Order_Item_Shipping();
-						$ship->set_method_title( $sh['method_title'] );
-						$ship->set_method_id( $sh['method_id'] );
-						if ( isset( $sh['instance_id'] ) && '' !== (string) $sh['instance_id'] && method_exists( $ship, 'set_instance_id' ) ) {
-							$ship->set_instance_id( $sh['instance_id'] );
-						}
-						$ship->set_total( $sh['total'] );
-						if ( isset( $sh['total_tax'] ) && method_exists( $ship, 'set_total_tax' ) ) {
-							$ship->set_total_tax( $sh['total_tax'] );
-						}
-						$order->add_item( $ship );
-					}
-				}
-				if ( class_exists( 'WC_Order_Item_Fee' ) && ! empty( $ord['fee_items'] ) ) {
-					foreach ( (array) $ord['fee_items'] as $fi ) {
-						$fee = new WC_Order_Item_Fee();
-						$fee->set_name( $fi['name'] );
-						$fee->set_total( $fi['total'] );
-						if ( isset( $fi['total_tax'] ) && method_exists( $fee, 'set_total_tax' ) ) {
-							$fee->set_total_tax( $fi['total_tax'] );
-						}
-						if ( method_exists( $fee, 'set_tax_status' ) ) {
-							$fee->set_tax_status( $fi['tax_status'] );
-						}
-						if ( isset( $fi['tax_class'] ) && method_exists( $fee, 'set_tax_class' ) ) {
-							$fee->set_tax_class( $fi['tax_class'] );
-						}
-						$order->add_item( $fee );
-					}
-				}
-				if ( class_exists( 'WC_Order_Item_Tax' ) && ! empty( $ord['tax_items'] ) ) {
-					foreach ( (array) $ord['tax_items'] as $tx ) {
-						$tax_item = new WC_Order_Item_Tax();
-						if ( method_exists( $tax_item, 'set_rate_code' ) ) {
-							$tax_item->set_rate_code( $tx['rate_code'] );
-						}
-						if ( method_exists( $tax_item, 'set_label' ) ) {
-							$tax_item->set_label( $tx['label'] );
-						}
-						if ( method_exists( $tax_item, 'set_tax_total' ) ) {
-							$tax_item->set_tax_total( $tx['tax_total'] );
-						}
-						if ( method_exists( $tax_item, 'set_shipping_tax_total' ) ) {
-							$tax_item->set_shipping_tax_total( $tx['shipping_tax_total'] );
-						}
-						$order->add_item( $tax_item );
-					}
-				}
-				if ( class_exists( 'WC_Order_Item_Coupon' ) && ! empty( $ord['coupon_items'] ) ) {
-					foreach ( (array) $ord['coupon_items'] as $cp ) {
-						$cp_item = new WC_Order_Item_Coupon();
-						$cp_item->set_code( $cp['code'] );
-						$cp_item->set_discount( $cp['discount'] );
-						if ( isset( $cp['discount_tax'] ) && method_exists( $cp_item, 'set_discount_tax' ) ) {
-							$cp_item->set_discount_tax( $cp['discount_tax'] );
-						}
-						$order->add_item( $cp_item );
-					}
-				}
-				if ( isset( $ord['discount_total'] ) && method_exists( $order, 'set_discount_total' ) ) {
-					$order->set_discount_total( $ord['discount_total'] );
-				}
-				if ( isset( $ord['discount_tax'] ) && method_exists( $order, 'set_discount_tax' ) ) {
-					$order->set_discount_tax( $ord['discount_tax'] );
-				}
-				if ( isset( $ord['shipping_total'] ) && method_exists( $order, 'set_shipping_total' ) ) {
-					$order->set_shipping_total( $ord['shipping_total'] );
-				}
-				if ( isset( $ord['shipping_tax'] ) && method_exists( $order, 'set_shipping_tax' ) ) {
-					$order->set_shipping_tax( $ord['shipping_tax'] );
-				}
-				// BUG-06 fix: Restore total_tax via set_cart_tax
-				if ( isset( $ord['total_tax'] ) && method_exists( $order, 'set_cart_tax' ) ) {
-					$order->set_cart_tax( $ord['total_tax'] );
-				}
-				$order->set_total( $ord['total'] );
-
-				// always_extra_order_meta: apply custom order meta even if gateway_tracking_meta toggle is disabled
-				if ( ! empty( $ord['order_meta'] ) && is_array( $ord['order_meta'] ) ) {
-					$safe_om = $include_gw_meta
-						? SM_Meta_Filter::filter_order_meta( $ord['order_meta'], $extra_order_meta )
-						: array_intersect_key( $ord['order_meta'], array_flip( SM_Meta_Filter::parse_custom_keys( $extra_order_meta ) ) );
-					foreach ( $safe_om as $omk => $omv ) {
-						if ( ! SM_Meta_Filter::is_blocked_key( $omk ) ) {
-							$order->update_meta_data( $omk, SM_Security::safe_unserialize( $omv ) );
-						}
-					}
-				}
-
-				if ( $protect_stock ) {
-					$order->update_meta_data( '_order_stock_reduced', 'yes' );
-				}
-				$order->update_meta_data( '_sm_source_order_id', (int) $ord['old_id'] );
-				$order->update_meta_data( '_sm_source_order_number', $order_number );
-				$order->update_meta_data( '_order_number', $order_number );
-				$order->save();
-
-				$new_order_id = $order->get_id();
-				$this->mapper->set( 'order', $ord['old_id'], $new_order_id );
-				$this->track_created( 'orders', (int) $new_order_id );
-				$stats['created']++;
-				if ( $new_customer_id > 0 ) {
-					$touched_customers[ $new_customer_id ] = true;
-				}
-
-				if ( $include_notes && ! empty( $ord['order_notes'] ) ) {
-					$stats['notes'] += $this->import_order_notes( $new_order_id, $ord['order_notes'] );
-				}
-
-				if ( $include_refunds && ! empty( $ord['refunds'] ) && function_exists( 'wc_create_refund' ) ) {
-					foreach ( (array) $ord['refunds'] as $ref ) {
-						// BUG-03 fix: Explicitly set restock_items => false so historical refunds never inflate live stock!
-						$ref_args = array(
-							'order_id'      => $new_order_id,
-							'amount'        => (float) $ref['amount'],
-							'reason'        => sanitize_text_field( $ref['reason'] ),
-							'restock_items' => false,
+					if ( function_exists( 'wc_get_orders' ) ) {
+						$existing_oid = 0;
+						$lookup_pairs = array(
+							array( '_sm_source_order_number', $order_number ),
+							array( '_sm_source_order_id', (string) (int) $ord['old_id'] ),
 						);
-						$ref_date = ! empty( $ref['date_created'] ) && strpos( (string) $ref['date_created'], '0000-00-00' ) !== 0 ? (string) $ref['date_created'] : '';
-						if ( '' !== $ref_date ) {
-							$ref_args['date_created'] = $ref_date;
-						}
-						$refund_obj = wc_create_refund( $ref_args );
-						if ( ! is_wp_error( $refund_obj ) && is_object( $refund_obj ) ) {
-							if ( '' !== $ref_date && method_exists( $refund_obj, 'set_date_created' ) ) {
-								try { $refund_obj->set_date_created( $ref_date ); } catch ( Throwable $e ) {}
+						foreach ( $lookup_pairs as $lp ) {
+							$cands = wc_get_orders( array(
+								'type'       => 'shop_order',
+								'limit'      => 5,
+								'return'     => 'ids',
+								'meta_key'   => $lp[0],
+								'meta_value' => $lp[1],
+							) );
+							foreach ( (array) $cands as $cand_id ) {
+								$cand_id = (int) $cand_id;
+								if ( $cand_id <= 0 ) {
+									continue;
+								}
+								if ( function_exists( 'wc_get_order' ) ) {
+									$cand_obj = wc_get_order( $cand_id );
+									if ( is_object( $cand_obj ) && method_exists( $cand_obj, 'get_meta' ) ) {
+										if ( (string) $cand_obj->get_meta( $lp[0], true ) === $lp[1] ) {
+											$existing_oid = $cand_id;
+											break 2;
+										}
+										continue;
+									}
+								}
+								$existing_oid = $cand_id;
+								break 2;
 							}
-							$refund_obj->update_meta_data( '_sm_source_refund_id', (int) $ref['old_refund_id'] );
-							$refund_obj->save();
-							$stats['refunds']++;
+						}
+						if ( $existing_oid > 0 ) {
+							$this->mapper->set( 'order', $ord['old_id'], $existing_oid );
+							$stats['skipped']++;
+							continue;
 						}
 					}
-				}
+					if ( $dry_run ) {
+						$stats['created']++;
+						continue;
+					}
 
-				if ( class_exists( '\Automattic\WooCommerce\Admin\API\Reports\Orders\Stats\DataStore' ) ) {
-					\Automattic\WooCommerce\Admin\API\Reports\Orders\Stats\DataStore::sync_order( $new_order_id );
+					$new_customer_id = $this->resolve_order_customer_id( $ord );
+					// BUG-05 fix: Normalize status by stripping leading wc- prefix
+					$clean_status    = preg_replace( '/^wc-/', '', strtolower( (string) $ord['status'] ) );
+					$final_status    = '' !== $clean_status ? $clean_status : 'pending';
+					$use_single_save = class_exists( 'WC_Order' );
+					if ( $use_single_save ) {
+						$order = new WC_Order();
+						if ( $new_customer_id > 0 && method_exists( $order, 'set_customer_id' ) ) {
+							$order->set_customer_id( $new_customer_id );
+						}
+						if ( method_exists( $order, 'set_created_via' ) ) {
+							$order->set_created_via( 'site-mover' );
+						}
+					} else {
+						$order = wc_create_order( array(
+							'customer_id' => $new_customer_id,
+							'status'      => 'pending',
+						) );
+					}
+					if ( is_wp_error( $order ) || ! is_object( $order ) ) {
+						continue;
+					}
+					if ( ! empty( $ord['billing'] ) && is_array( $ord['billing'] ) ) {
+						$billing = $ord['billing'];
+						if ( isset( $billing['email'] ) && '' !== (string) $billing['email'] ) {
+							$be = sanitize_email( (string) $billing['email'] );
+							$billing['email'] = is_email( $be ) ? $be : '';
+						}
+						$order->set_address( $billing, 'billing' );
+					}
+					if ( ! empty( $ord['shipping'] ) && is_array( $ord['shipping'] ) ) {
+						$order->set_address( $ord['shipping'], 'shipping' );
+					}
+					if ( ! empty( $ord['currency'] ) ) {
+						try {
+							$order->set_currency( $ord['currency'] );
+						} catch ( Throwable $ce ) {
+							$this->logger->warning( 'Order currency skipped: ' . $ce->getMessage(), array( 'old_id' => $ord['old_id'] ) );
+						}
+					}
+					if ( ! empty( $ord['order_key'] ) && method_exists( $order, 'set_order_key' ) ) {
+						$order->set_order_key( sanitize_text_field( (string) $ord['order_key'] ) );
+					}
+					if ( isset( $ord['prices_include_tax'] ) && method_exists( $order, 'set_prices_include_tax' ) ) {
+						$order->set_prices_include_tax( (bool) $ord['prices_include_tax'] );
+					}
+					// BUG-25 fix: Guard invalid 0000-00-00 dates
+					if ( ! empty( $ord['date_created'] ) && strpos( (string) $ord['date_created'], '0000-00-00' ) !== 0 ) {
+						try { $order->set_date_created( $ord['date_created'] ); } catch ( Throwable $e ) {}
+					}
+					if ( ! empty( $ord['date_paid'] ) && strpos( (string) $ord['date_paid'], '0000-00-00' ) !== 0 && method_exists( $order, 'set_date_paid' ) ) {
+						try { $order->set_date_paid( $ord['date_paid'] ); } catch ( Throwable $e ) {}
+					}
+					if ( ! empty( $ord['date_completed'] ) && strpos( (string) $ord['date_completed'], '0000-00-00' ) !== 0 && method_exists( $order, 'set_date_completed' ) ) {
+						try { $order->set_date_completed( $ord['date_completed'] ); } catch ( Throwable $e ) {}
+					}
+					if ( $include_gw_meta && ! empty( $ord['transaction_id'] ) && method_exists( $order, 'set_transaction_id' ) ) {
+						$order->set_transaction_id( $ord['transaction_id'] );
+					}
+					if ( ! empty( $ord['customer_ip'] ) && method_exists( $order, 'set_customer_ip_address' ) ) {
+						$order->set_customer_ip_address( $ord['customer_ip'] );
+					}
+					if ( ! empty( $ord['customer_user_agent'] ) && method_exists( $order, 'set_customer_user_agent' ) ) {
+						$order->set_customer_user_agent( $ord['customer_user_agent'] );
+					}
+					if ( ! empty( $ord['payment_method'] ) ) {
+						$order->set_payment_method( $ord['payment_method'] );
+					}
+					if ( ! empty( $ord['payment_title'] ) ) {
+						$order->set_payment_method_title( $ord['payment_title'] );
+					}
+					if ( ! empty( $ord['customer_note'] ) ) {
+						$order->set_customer_note( $ord['customer_note'] );
+					}
+					foreach ( (array) ( isset( $ord['items'] ) ? $ord['items'] : array() ) as $it ) {
+						$item   = new WC_Order_Item_Product();
+						$it_sku = isset( $it['sku'] ) ? (string) $it['sku'] : '';
+						$vid    = ! empty( $it['variation_id'] ) ? $this->resolve_product_id_by_business_key( $it['variation_id'], $it_sku, '', true ) : 0;
+						$pid    = $this->resolve_product_id_by_business_key( $it['product_id'], $vid > 0 ? '' : $it_sku, '', false );
+						if ( $pid > 0 && function_exists( 'get_post_type' ) ) {
+							$p_type = (string) get_post_type( $pid );
+							if ( 'product_variation' === $p_type && function_exists( 'wp_get_post_parent_id' ) ) {
+								$parent_pid = (int) wp_get_post_parent_id( $pid );
+								if ( $vid <= 0 ) {
+									$vid = $pid;
+								}
+								$pid = $parent_pid > 0 ? $parent_pid : 0;
+							} elseif ( '' !== $p_type && 'product' !== $p_type ) {
+								$pid = 0;
+							}
+						} elseif ( $pid <= 0 && $vid > 0 && function_exists( 'wp_get_post_parent_id' ) ) {
+							$pid = (int) wp_get_post_parent_id( $vid );
+						}
+						if ( $vid > 0 && function_exists( 'get_post_type' ) ) {
+							$v_type = (string) get_post_type( $vid );
+							if ( '' !== $v_type && 'product_variation' !== $v_type ) {
+								$vid = 0;
+							}
+						}
+
+						$item->set_name( $it['name'] );
+						$item->set_product_id( $pid );
+						$item->set_variation_id( $vid );
+						$item->set_quantity( (int) $it['quantity'] );
+						$item->set_subtotal( $it['subtotal'] );
+						if ( isset( $it['subtotal_tax'] ) && method_exists( $item, 'set_subtotal_tax' ) ) {
+							$item->set_subtotal_tax( $it['subtotal_tax'] );
+						}
+						$item->set_total( $it['total'] );
+						if ( isset( $it['total_tax'] ) && method_exists( $item, 'set_total_tax' ) ) {
+							$item->set_total_tax( $it['total_tax'] );
+						}
+						if ( ! empty( $it['taxes'] ) && is_array( $it['taxes'] ) && method_exists( $item, 'set_taxes' ) ) {
+							$item->set_taxes( $it['taxes'] );
+						}
+						if ( ! empty( $it['meta'] ) && is_array( $it['meta'] ) && method_exists( $item, 'add_meta_data' ) ) {
+							foreach ( $it['meta'] as $imk => $imv ) {
+								$item->add_meta_data( $imk, $imv, true );
+							}
+						}
+						$order->add_item( $item );
+					}
+					if ( class_exists( 'WC_Order_Item_Shipping' ) && isset( $ord['shipping_items'] ) && is_array( $ord['shipping_items'] ) ) {
+						foreach ( $ord['shipping_items'] as $sh ) {
+							$ship = new WC_Order_Item_Shipping();
+							$ship->set_method_title( $sh['method_title'] );
+							$ship->set_method_id( $sh['method_id'] );
+							if ( isset( $sh['instance_id'] ) && '' !== (string) $sh['instance_id'] && method_exists( $ship, 'set_instance_id' ) ) {
+								$ship->set_instance_id( $sh['instance_id'] );
+							}
+							$ship->set_total( $sh['total'] );
+							if ( is_callable( array( $ship, 'set_taxes' ) ) ) {
+								if ( ! empty( $sh['taxes'] ) && is_array( $sh['taxes'] ) ) {
+									$ship->set_taxes( $sh['taxes'] );
+								} elseif ( isset( $sh['total_tax'] ) && (float) $sh['total_tax'] != 0.0 ) {
+									$ship->set_taxes( array( 'total' => array( 1 => (float) $sh['total_tax'] ) ) );
+								}
+							}
+							if ( ! empty( $sh['meta'] ) && is_array( $sh['meta'] ) && method_exists( $ship, 'add_meta_data' ) ) {
+								foreach ( $sh['meta'] as $smk => $smv ) {
+									$ship->add_meta_data( $smk, $smv, true );
+								}
+							}
+							$order->add_item( $ship );
+						}
+					}
+					if ( class_exists( 'WC_Order_Item_Fee' ) && ! empty( $ord['fee_items'] ) ) {
+						foreach ( (array) $ord['fee_items'] as $fi ) {
+							$fee = new WC_Order_Item_Fee();
+							$fee->set_name( $fi['name'] );
+							$fee->set_total( $fi['total'] );
+							if ( isset( $fi['total_tax'] ) && method_exists( $fee, 'set_total_tax' ) ) {
+								$fee->set_total_tax( $fi['total_tax'] );
+							}
+							if ( isset( $fi['tax_status'] ) && method_exists( $fee, 'set_tax_status' ) ) {
+								$fee->set_tax_status( $fi['tax_status'] );
+							}
+							if ( isset( $fi['tax_class'] ) && method_exists( $fee, 'set_tax_class' ) ) {
+								$fee->set_tax_class( $fi['tax_class'] );
+							}
+							if ( ! empty( $fi['taxes'] ) && is_array( $fi['taxes'] ) && method_exists( $fee, 'set_taxes' ) ) {
+								$fee->set_taxes( $fi['taxes'] );
+							}
+							$order->add_item( $fee );
+						}
+					}
+					if ( class_exists( 'WC_Order_Item_Tax' ) && ! empty( $ord['tax_items'] ) ) {
+						foreach ( (array) $ord['tax_items'] as $tx ) {
+							$tax_item = new WC_Order_Item_Tax();
+							if ( method_exists( $tax_item, 'set_rate_code' ) ) {
+								$tax_item->set_rate_code( $tx['rate_code'] );
+							}
+							if ( method_exists( $tax_item, 'set_label' ) ) {
+								$tax_item->set_label( $tx['label'] );
+							}
+							if ( method_exists( $tax_item, 'set_tax_total' ) ) {
+								$tax_item->set_tax_total( $tx['tax_total'] );
+							}
+							if ( method_exists( $tax_item, 'set_shipping_tax_total' ) ) {
+								$tax_item->set_shipping_tax_total( $tx['shipping_tax_total'] );
+							}
+							$order->add_item( $tax_item );
+						}
+					}
+					if ( class_exists( 'WC_Order_Item_Coupon' ) && ! empty( $ord['coupon_items'] ) ) {
+						foreach ( (array) $ord['coupon_items'] as $cp ) {
+							$cp_item = new WC_Order_Item_Coupon();
+							$cp_item->set_code( $cp['code'] );
+							$cp_item->set_discount( $cp['discount'] );
+							if ( isset( $cp['discount_tax'] ) && method_exists( $cp_item, 'set_discount_tax' ) ) {
+								$cp_item->set_discount_tax( $cp['discount_tax'] );
+							}
+							$order->add_item( $cp_item );
+						}
+					}
+					if ( isset( $ord['discount_total'] ) && method_exists( $order, 'set_discount_total' ) ) {
+						$order->set_discount_total( $ord['discount_total'] );
+					}
+					if ( isset( $ord['discount_tax'] ) && method_exists( $order, 'set_discount_tax' ) ) {
+						$order->set_discount_tax( $ord['discount_tax'] );
+					}
+					if ( isset( $ord['shipping_total'] ) && method_exists( $order, 'set_shipping_total' ) ) {
+						$order->set_shipping_total( $ord['shipping_total'] );
+					}
+					if ( isset( $ord['shipping_tax'] ) && method_exists( $order, 'set_shipping_tax' ) ) {
+						$order->set_shipping_tax( $ord['shipping_tax'] );
+					}
+					// Restore cart_tax accurately without double-counting shipping_tax
+					if ( method_exists( $order, 'set_cart_tax' ) ) {
+						if ( isset( $ord['cart_tax'] ) && '' !== (string) $ord['cart_tax'] ) {
+							$order->set_cart_tax( $ord['cart_tax'] );
+						} elseif ( isset( $ord['total_tax'] ) ) {
+							$ship_tx  = isset( $ord['shipping_tax'] ) ? (float) $ord['shipping_tax'] : 0.0;
+							$cart_tax = max( 0.0, (float) $ord['total_tax'] - $ship_tx );
+							$order->set_cart_tax( $cart_tax );
+						}
+					}
+					$order->set_total( $ord['total'] );
+
+					// always_extra_order_meta: apply custom order meta even if gateway_tracking_meta toggle is disabled
+					if ( ! empty( $ord['order_meta'] ) && is_array( $ord['order_meta'] ) ) {
+						$safe_om = $include_gw_meta
+							? SM_Meta_Filter::filter_order_meta( $ord['order_meta'], $extra_order_meta, false )
+							: array_intersect_key( $ord['order_meta'], array_flip( SM_Meta_Filter::parse_custom_keys( $extra_order_meta ) ) );
+						foreach ( $safe_om as $omk => $omv ) {
+							if ( ! SM_Meta_Filter::is_blocked_key( $omk ) ) {
+								$order->update_meta_data( $omk, SM_Security::safe_unserialize( $omv ) );
+							}
+						}
+					}
+
+					$should_mark_reduced = array_key_exists( 'stock_reduced', $ord )
+						? ( true === $ord['stock_reduced'] )
+						: ( ! in_array( $final_status, $non_reduced_statuses, true ) );
+					if ( $protect_stock && $should_mark_reduced ) {
+						$order->update_meta_data( '_order_stock_reduced', 'yes' );
+					}
+					$order->update_meta_data( '_sm_source_order_id', (int) $ord['old_id'] );
+					$order->update_meta_data( '_sm_source_order_number', $order_number );
+					$order->update_meta_data( '_order_number', $order_number );
+					if ( $use_single_save ) {
+						if ( method_exists( $order, 'set_status' ) ) {
+							$order->set_status( $final_status );
+						}
+						$order->save();
+					} else {
+						$order->save();
+						if ( 'pending' !== $final_status && method_exists( $order, 'set_status' ) ) {
+							$order->set_status( $final_status );
+							$order->save();
+						}
+					}
+
+					$new_order_id = $order->get_id();
+					$this->mapper->set( 'order', $ord['old_id'], $new_order_id );
+					$this->track_created( 'orders', (int) $new_order_id );
+					$stats['created']++;
+					if ( $new_customer_id > 0 ) {
+						$touched_customers[ $new_customer_id ] = true;
+					}
+
+					if ( $include_notes && ! empty( $ord['order_notes'] ) ) {
+						$stats['notes'] += $this->import_order_notes( $new_order_id, $ord['order_notes'] );
+					}
+
+					if ( $include_refunds && ! empty( $ord['refunds'] ) && function_exists( 'wc_create_refund' ) ) {
+						foreach ( (array) $ord['refunds'] as $ref ) {
+							// BUG-03 fix: Explicitly set restock_items => false so historical refunds never inflate live stock!
+							$ref_args = array(
+								'order_id'      => $new_order_id,
+								'amount'        => (float) $ref['amount'],
+								'reason'        => sanitize_text_field( $ref['reason'] ),
+								'restock_items' => false,
+							);
+							$ref_date = ! empty( $ref['date_created'] ) && strpos( (string) $ref['date_created'], '0000-00-00' ) !== 0 ? (string) $ref['date_created'] : '';
+							if ( '' !== $ref_date ) {
+								$ref_args['date_created'] = $ref_date;
+							}
+							$refund_obj = wc_create_refund( $ref_args );
+							if ( ! is_wp_error( $refund_obj ) && is_object( $refund_obj ) ) {
+								if ( '' !== $ref_date && method_exists( $refund_obj, 'set_date_created' ) ) {
+									try { $refund_obj->set_date_created( $ref_date ); } catch ( Throwable $e ) {}
+								}
+								$refund_obj->update_meta_data( '_sm_source_refund_id', (int) $ref['old_refund_id'] );
+								$refund_obj->save();
+								$stats['refunds']++;
+							}
+						}
+					}
+
+					if ( class_exists( '\Automattic\WooCommerce\Admin\API\Reports\Orders\Stats\DataStore' ) ) {
+						\Automattic\WooCommerce\Admin\API\Reports\Orders\Stats\DataStore::sync_order( $new_order_id );
+					}
+				} catch ( Throwable $oe ) {
+					$this->logger->warning( 'Order import failed: ' . $oe->getMessage(), array( 'old_id' => isset( $ord['old_id'] ) ? (int) $ord['old_id'] : 0 ) );
+					continue;
 				}
 			}
 
@@ -2078,6 +2477,11 @@ class SM_Importer {
 				}
 			}
 		} finally {
+			if ( function_exists( 'add_action' ) && ! empty( $coupon_hooks_detached ) ) {
+				foreach ( $coupon_hooks_detached as $chk => $prio_int ) {
+					add_action( $chk, 'wc_update_coupon_usage_counts', $prio_int );
+				}
+			}
 			if ( function_exists( 'remove_filter' ) ) {
 				foreach ( $suppressed_hooks as $hook ) {
 					remove_filter( $hook, '__return_false', 999 );
@@ -2091,11 +2495,13 @@ class SM_Importer {
 		return $stats;
 	}
 
-	public function import_reviews( $reviews, $dry_run = false ) {
+	public function import_reviews( $reviews, $dry_run = false, &$skipped = 0 ) {
 		$created = 0;
+		$skipped = 0;
 		if ( ! function_exists( 'wp_insert_comment' ) ) {
 			return $created;
 		}
+		$touched_products = array();
 		foreach ( self::sort_comments_hierarchically( $reviews ) as $rev ) {
 			if ( function_exists( 'get_comments' ) && ! empty( $rev['old_id'] ) ) {
 				$existing_ids = get_comments( array(
@@ -2104,8 +2510,17 @@ class SM_Importer {
 					'fields'     => 'ids',
 					'number'     => 1,
 				) );
+				if ( empty( $existing_ids ) ) {
+					$existing_ids = get_comments( array(
+						'meta_key'   => '_sm_source_review_id',
+						'meta_value' => (int) $rev['old_id'],
+						'fields'     => 'ids',
+						'number'     => 1,
+					) );
+				}
 				if ( ! empty( $existing_ids ) ) {
 					$this->mapper->set( 'comment', (int) $rev['old_id'], (int) $existing_ids[0] );
+					$skipped++;
 					continue;
 				}
 			}
@@ -2123,17 +2538,14 @@ class SM_Importer {
 				false
 			);
 			if ( $pid <= 0 ) {
+				$this->logger->warning( 'Review skipped because parent product was not found', array( 'old_review_id' => isset( $rev['old_id'] ) ? (int) $rev['old_id'] : 0, 'product_old_id' => isset( $rev['product_old_id'] ) ? (int) $rev['product_old_id'] : 0 ) );
 				continue;
 			}
 			$uid = $this->mapper->get( 'user', $rev['user_old_id'] );
 			if ( $uid <= 0 && ! empty( $rev['comment_author_email'] ) ) {
 				$u_found = $this->find_existing_user_by_business_key( $rev['comment_author_email'], '' );
-				if ( $u_found ) {
-					$u_roles = isset( $u_found->roles ) ? (array) $u_found->roles : array();
-					$is_sa   = ! empty( $u_found->ID ) && function_exists( 'is_multisite' ) && is_multisite() && function_exists( 'is_super_admin' ) && is_super_admin( $u_found->ID );
-					if ( ! $is_sa && empty( array_intersect( $u_roles, SM_Security::FORBIDDEN_DEFAULT_ROLES ) ) ) {
-						$uid = (int) $u_found->ID;
-					}
+				if ( $u_found && ! SM_Security::is_privileged_user( $u_found ) ) {
+					$uid = (int) $u_found->ID;
 				}
 			}
 			$parent_rev = ! empty( $rev['parent_old_id'] ) ? $this->mapper->get( 'comment', (int) $rev['parent_old_id'] ) : 0;
@@ -2155,6 +2567,7 @@ class SM_Importer {
 				$this->mapper->set( 'comment', (int) $rev['old_id'], $cid );
 				$this->track_created( 'comments', (int) $cid );
 				update_comment_meta( $cid, '_sm_source_comment_id', (int) $rev['old_id'] );
+				update_comment_meta( $cid, '_sm_source_review_id', (int) $rev['old_id'] );
 				if ( ! empty( $rev['verified'] ) ) {
 					update_comment_meta( $cid, 'verified', 1 );
 				}
@@ -2163,68 +2576,143 @@ class SM_Importer {
 				if ( $rating > 0 ) {
 					update_comment_meta( $cid, 'rating', max( 1, min( 5, $rating ) ) );
 				}
+				$touched_products[ $pid ] = true;
 				$created++;
+			}
+		}
+		if ( ! $dry_run && class_exists( 'WC_Comments' ) && method_exists( 'WC_Comments', 'clear_transients' ) ) {
+			foreach ( array_keys( $touched_products ) as $tpid ) {
+				WC_Comments::clear_transients( (int) $tpid );
 			}
 		}
 		return $created;
 	}
 
-	public function import_coupons( $coupons, $dry_run = false ) {
+	public function import_coupons( $coupons, $dry_run = false, &$skipped = 0 ) {
 		$created = 0;
+		$skipped = 0;
 		if ( ! function_exists( 'wp_insert_post' ) ) {
 			return $created;
 		}
 		foreach ( (array) $coupons as $cp ) {
+			if ( $this->anonymize_pii ) {
+				$cp = SM_Crypto::anonymize_coupon_record( $cp );
+			}
+			$existing_cid = 0;
 			if ( function_exists( 'wc_get_coupon_id_by_code' ) ) {
 				$existing_cid = (int) wc_get_coupon_id_by_code( $cp['code'] );
-				if ( $existing_cid > 0 ) {
-					// BUG-13 fix: Record existing coupon ID in mapper
-					$this->mapper->set( 'coupon', $cp['old_id'], $existing_cid );
-					continue;
+			}
+			if ( $existing_cid <= 0 && ! empty( $cp['old_id'] ) && function_exists( 'get_posts' ) ) {
+				$by_csrc = get_posts( array(
+					'post_type'        => 'shop_coupon',
+					'post_status'      => 'any',
+					'meta_key'         => '_sm_source_coupon_id',
+					'meta_value'       => (int) $cp['old_id'],
+					'posts_per_page'   => 1,
+					'fields'           => 'ids',
+					'suppress_filters' => true,
+				) );
+				if ( ! empty( $by_csrc ) ) {
+					$existing_cid = (int) $by_csrc[0];
 				}
+			}
+			if ( $existing_cid <= 0 && ! empty( $cp['code'] ) && function_exists( 'get_posts' ) ) {
+				$by_ctitle = get_posts( array(
+					'post_type'        => 'shop_coupon',
+					'post_status'      => 'any',
+					'title'            => (string) $cp['code'],
+					'posts_per_page'   => 1,
+					'fields'           => 'ids',
+					'suppress_filters' => true,
+				) );
+				if ( ! empty( $by_ctitle ) ) {
+					$existing_cid = (int) $by_ctitle[0];
+				}
+			}
+			if ( $existing_cid > 0 ) {
+				// BUG-13 fix: Record existing coupon ID in mapper
+				$this->mapper->set( 'coupon', $cp['old_id'], $existing_cid );
+				$skipped++;
+				continue;
 			}
 			if ( $dry_run ) {
 				$created++;
 				continue;
 			}
+
+			$cp_meta            = isset( $cp['meta'] ) && is_array( $cp['meta'] ) ? $cp['meta'] : array();
+			$downgrade_to_draft = false;
+			$prepared_meta      = array();
+			foreach ( $cp_meta as $mk => $mv ) {
+				if ( SM_Meta_Filter::is_blocked_key( $mk ) ) {
+					continue;
+				}
+				if ( 'product_ids' === $mk || 'exclude_product_ids' === $mk ) {
+					$orig_ids = array_values( array_filter( array_map( 'intval', explode( ',', (string) $mv ) ) ) );
+					$remapped = array();
+					foreach ( $orig_ids as $old_pid ) {
+						$np = $this->mapper->get( 'product', $old_pid );
+						if ( $np <= 0 ) {
+							$np = $this->mapper->get( 'variation', $old_pid );
+						}
+						if ( $np > 0 ) {
+							$remapped[] = $np;
+						}
+					}
+					if ( 'product_ids' === $mk && ! empty( $orig_ids ) && empty( $remapped ) ) {
+						$downgrade_to_draft = true;
+					} elseif ( 'exclude_product_ids' === $mk && count( $remapped ) < count( $orig_ids ) ) {
+						$downgrade_to_draft = true;
+					}
+					$mv = implode( ',', $remapped );
+				} elseif ( 'product_categories' === $mk || 'exclude_product_categories' === $mk ) {
+					$orig_tids = array_values( array_filter( array_map( 'intval', (array) SM_Security::safe_unserialize( $mv ) ) ) );
+					$remapped  = array();
+					foreach ( $orig_tids as $old_tid ) {
+						$nt = $this->mapper->get( 'term', $old_tid );
+						if ( $nt > 0 ) {
+							$remapped[] = $nt;
+						}
+					}
+					if ( 'product_categories' === $mk && ! empty( $orig_tids ) && empty( $remapped ) ) {
+						$downgrade_to_draft = true;
+					} elseif ( 'exclude_product_categories' === $mk && count( $remapped ) < count( $orig_tids ) ) {
+						$downgrade_to_draft = true;
+					}
+					$mv = $remapped;
+				} else {
+					$mv = SM_Security::safe_unserialize( $mv );
+				}
+				$prepared_meta[ $mk ] = $mv;
+			}
+
+			$cp_status = SM_Security::sanitize_post_status( isset( $cp['post_status'] ) ? $cp['post_status'] : 'publish' );
+			if ( $downgrade_to_draft && 'publish' === $cp_status ) {
+				$cp_status = 'draft';
+				$this->logger->warning( 'Coupon downgraded to draft because product/category restrictions could not be fully remapped', array( 'code' => (string) $cp['code'] ) );
+			}
+
 			$cp_args = array(
 				'post_type'    => 'shop_coupon',
 				'post_title'   => sanitize_text_field( $cp['code'] ),
 				'post_excerpt' => sanitize_text_field( $cp['description'] ),
-				'post_status'  => SM_Security::sanitize_post_status( isset( $cp['post_status'] ) ? $cp['post_status'] : 'publish' ),
+				'post_status'  => $cp_status,
 			);
 			if ( ! empty( $cp['post_date'] ) && strpos( (string) $cp['post_date'], '0000-00-00' ) !== 0 ) {
 				$cp_args['post_date'] = (string) $cp['post_date'];
 			}
+			if ( ! empty( $cp['post_date_gmt'] ) && strpos( (string) $cp['post_date_gmt'], '0000-00-00' ) !== 0 ) {
+				$cp_args['post_date_gmt'] = (string) $cp['post_date_gmt'];
+			}
+			if ( function_exists( 'wp_slash' ) ) {
+				$cp_args = wp_slash( $cp_args );
+			}
 			$cid = wp_insert_post( $cp_args, true );
-			if ( ! is_wp_error( $cid ) ) {
+			if ( ! is_wp_error( $cid ) && $cid ) {
 				$this->mapper->set( 'coupon', $cp['old_id'], $cid );
 				$this->track_created( 'coupons', (int) $cid );
-				foreach ( (array) $cp['meta'] as $mk => $mv ) {
-					if ( SM_Meta_Filter::is_blocked_key( $mk ) ) {
-						continue;
-					}
-					if ( 'product_ids' === $mk || 'exclude_product_ids' === $mk ) {
-						$remapped = array();
-						foreach ( array_filter( array_map( 'intval', explode( ',', (string) $mv ) ) ) as $old_pid ) {
-							$np = $this->mapper->get( 'product', $old_pid );
-							if ( $np > 0 ) {
-								$remapped[] = $np;
-							}
-						}
-						$mv = implode( ',', $remapped );
-					} elseif ( 'product_categories' === $mk || 'exclude_product_categories' === $mk ) {
-						$remapped = array();
-						foreach ( (array) ( SM_Security::safe_unserialize( $mv ) ) as $old_tid ) {
-							$nt = $this->mapper->get( 'term', $old_tid );
-							if ( $nt > 0 ) {
-								$remapped[] = $nt;
-							}
-						}
-						$mv = $remapped;
-					} else {
-						$mv = SM_Security::safe_unserialize( $mv );
-					}
+				update_post_meta( $cid, '_sm_source_coupon_id', (int) $cp['old_id'] );
+				foreach ( $prepared_meta as $mk => $mv ) {
 					SM_Security::safe_update_meta( 'post', $cid, $mk, $mv );
 				}
 				if ( ! empty( $cp['used_by'] ) && function_exists( 'add_post_meta' ) ) {
@@ -2248,12 +2736,13 @@ class SM_Importer {
 	/**
 	 * Import WordPress Navigation Menus, items (with parent hierarchy & remapped object IDs), and menu locations (v7.0.0).
 	 */
-	public function import_nav_menus( $menus_bundle, $remapper, $dry_run = false, $features = array() ) {
-		$stats = array( 'menus' => 0, 'items' => 0 );
+	public function import_nav_menus( $menus_bundle, $remapper, $dry_run = false, $features = array(), &$skipped = 0 ) {
+		$stats   = array( 'menus' => 0, 'items' => 0 );
+		$skipped = 0;
 		if ( ! is_array( $menus_bundle ) || empty( $menus_bundle['menus'] ) ) {
 			return $stats;
 		}
-		$remap_urls = ! isset( $features['remap_urls'] ) || ! empty( $features['remap_urls'] );
+		$remap_urls = is_array( $features ) ? ( ! isset( $features['remap_urls'] ) || ! empty( $features['remap_urls'] ) ) : (bool) $features;
 		$menus_list = (array) $menus_bundle['menus'];
 
 		foreach ( $menus_list as $m ) {
@@ -2268,12 +2757,42 @@ class SM_Importer {
 			if ( ! function_exists( 'wp_create_nav_menu' ) || ! function_exists( 'wp_update_nav_menu_item' ) ) {
 				continue;
 			}
-			$existing_menu = function_exists( 'wp_get_nav_menu_object' ) ? wp_get_nav_menu_object( $m['name'] ) : false;
+			$existing_menu     = function_exists( 'wp_get_nav_menu_object' ) ? wp_get_nav_menu_object( $m['name'] ) : false;
+			$is_existing_menu  = false;
+			$existing_item_sig = array();
+			$build_menu_sig = function ( $type, $object, $object_id, $url, $title ) {
+				$t_norm = strtolower( trim( (string) $title ) );
+				if ( in_array( $type, array( 'post_type', 'taxonomy' ), true ) && (int) $object_id > 0 ) {
+					return $type . '|' . $object . '|' . (int) $object_id . '|' . $t_norm;
+				}
+				return $type . '|' . rtrim( strtolower( trim( (string) $url ) ), '/' ) . '|' . $t_norm;
+			};
 			if ( $existing_menu && ! empty( $existing_menu->term_id ) ) {
-				$menu_id = (int) $existing_menu->term_id;
+				$menu_id          = (int) $existing_menu->term_id;
+				$is_existing_menu = true;
 				if ( 'skip' === $this->conflict_policy ) {
 					$this->mapper->set( 'nav_menu', (int) $m['old_id'], $menu_id );
+					$skipped++;
 					continue;
+				}
+				if ( 'update' === $this->conflict_policy && function_exists( 'wp_get_nav_menu_items' ) && function_exists( 'wp_delete_post' ) ) {
+					foreach ( (array) wp_get_nav_menu_items( $menu_id ) as $old_mi ) {
+						if ( is_object( $old_mi ) && ! empty( $old_mi->ID ) ) {
+							wp_delete_post( (int) $old_mi->ID, true );
+						}
+					}
+				} elseif ( 'merge_meta' === $this->conflict_policy && function_exists( 'wp_get_nav_menu_items' ) ) {
+					foreach ( (array) wp_get_nav_menu_items( $menu_id ) as $ex_mi ) {
+						if ( is_object( $ex_mi ) ) {
+							$ex_type = isset( $ex_mi->type ) ? sanitize_key( (string) $ex_mi->type ) : 'custom';
+							$ex_obj  = isset( $ex_mi->object ) ? sanitize_key( (string) $ex_mi->object ) : 'custom';
+							$ex_oid  = isset( $ex_mi->object_id ) ? (int) $ex_mi->object_id : 0;
+							$ex_url  = isset( $ex_mi->url ) ? (string) $ex_mi->url : '';
+							$ex_ttl  = isset( $ex_mi->title ) ? (string) $ex_mi->title : '';
+							$sig     = $build_menu_sig( $ex_type, $ex_obj, $ex_oid, $ex_url, $ex_ttl );
+							$existing_item_sig[ $sig ] = isset( $ex_mi->ID ) ? (int) $ex_mi->ID : 0;
+						}
+					}
 				}
 			} else {
 				$menu_id = wp_create_nav_menu( sanitize_text_field( (string) $m['name'] ) );
@@ -2328,15 +2847,27 @@ class SM_Importer {
 					$final_object = 'custom';
 				}
 
+				$clean_title = sanitize_text_field( isset( $it['title'] ) ? (string) $it['title'] : '' );
+				$clean_url   = esc_url_raw( $url );
+				if ( $is_existing_menu && 'merge_meta' === $this->conflict_policy ) {
+					$cand_sig = $build_menu_sig( $final_type, $final_object, $new_obj_id, $clean_url, $clean_title );
+					if ( isset( $existing_item_sig[ $cand_sig ] ) ) {
+						if ( $existing_item_sig[ $cand_sig ] > 0 ) {
+							$this->mapper->set( 'menu_item', (int) $it['old_id'], (int) $existing_item_sig[ $cand_sig ] );
+						}
+						continue;
+					}
+				}
+
 				$parent_item = ! empty( $it['parent_old_id'] ) ? $this->mapper->get( 'menu_item', (int) $it['parent_old_id'] ) : 0;
 				$new_item_id = wp_update_nav_menu_item( $menu_id, 0, array(
-					'menu-item-title'       => sanitize_text_field( isset( $it['title'] ) ? (string) $it['title'] : '' ),
+					'menu-item-title'       => $clean_title,
 					'menu-item-type'        => $final_type,
 					'menu-item-object'      => $final_object,
 					'menu-item-object-id'   => $new_obj_id,
 					'menu-item-parent-id'   => $parent_item,
 					'menu-item-position'    => isset( $it['menu_order'] ) ? (int) $it['menu_order'] : 0,
-					'menu-item-url'         => esc_url_raw( $url ),
+					'menu-item-url'         => $clean_url,
 					'menu-item-target'      => isset( $it['target'] ) ? sanitize_text_field( (string) $it['target'] ) : '',
 					'menu-item-attr-title'  => isset( $it['attr_title'] ) ? sanitize_text_field( (string) $it['attr_title'] ) : '',
 					'menu-item-description' => isset( $it['description'] ) ? sanitize_text_field( (string) $it['description'] ) : '',
@@ -2356,9 +2887,13 @@ class SM_Importer {
 			$current_locs = function_exists( 'get_nav_menu_locations' ) ? (array) get_nav_menu_locations() : array();
 			$changed      = false;
 			foreach ( $menus_bundle['locations'] as $loc_key => $old_menu_id ) {
+				$clean_loc = sanitize_key( (string) $loc_key );
+				if ( in_array( $this->conflict_policy, array( 'skip', 'merge_meta' ), true ) && ! empty( $current_locs[ $clean_loc ] ) ) {
+					continue;
+				}
 				$new_mid = $this->mapper->get( 'nav_menu', (int) $old_menu_id );
 				if ( $new_mid > 0 ) {
-					$current_locs[ sanitize_key( (string) $loc_key ) ] = $new_mid;
+					$current_locs[ $clean_loc ] = $new_mid;
 					$changed = true;
 				}
 			}
@@ -2396,18 +2931,7 @@ class SM_Importer {
 			'woocommerce_terms_page_id',
 		);
 
-		if ( ! empty( $settings_data['options'] ) && is_array( $settings_data['options'] ) ) {
-			foreach ( $settings_data['options'] as $k => $v ) {
-				if ( ! in_array( (string) $k, $allowed_scalar, true ) ) {
-					continue;
-				}
-				if ( ! $dry_run && function_exists( 'update_option' ) ) {
-					update_option( (string) $k, is_string( $v ) ? sanitize_text_field( $v ) : $v );
-				}
-				$applied++;
-			}
-		}
-
+		// Process page_refs before show_on_front so front-page mode points to valid remapped IDs.
 		if ( ! empty( $settings_data['page_refs'] ) && is_array( $settings_data['page_refs'] ) ) {
 			foreach ( $settings_data['page_refs'] as $pk => $ref ) {
 				if ( ! in_array( (string) $pk, $allowed_page_refs, true ) || ! is_array( $ref ) ) {
@@ -2429,6 +2953,54 @@ class SM_Importer {
 					$applied++;
 				}
 			}
+		}
+
+		$permalink_changed = false;
+		if ( ! empty( $settings_data['options'] ) && is_array( $settings_data['options'] ) ) {
+			$prev_permalink = function_exists( 'get_option' ) ? (string) get_option( 'permalink_structure', '' ) : '';
+			foreach ( $settings_data['options'] as $k => $v ) {
+				$k = (string) $k;
+				if ( ! in_array( $k, $allowed_scalar, true ) ) {
+					continue;
+				}
+				if ( 'show_on_front' === $k && 'page' === strtolower( trim( (string) $v ) ) && ! $dry_run ) {
+					$front_id = function_exists( 'get_option' ) ? (int) get_option( 'page_on_front', 0 ) : 0;
+					$posts_id = function_exists( 'get_option' ) ? (int) get_option( 'page_for_posts', 0 ) : 0;
+					if ( $front_id <= 0 && $posts_id <= 0 ) {
+						$this->logger->warning( 'Skipped setting show_on_front=page because neither page_on_front nor page_for_posts is set' );
+						continue;
+					}
+				}
+				if ( 'permalink_structure' === $k ) {
+					$clean_v = function_exists( 'sanitize_option' )
+						? (string) sanitize_option( 'permalink_structure', (string) $v )
+						: trim( strip_tags( (string) preg_replace( '/[\x00-\x1F\x7F]/', '', (string) $v ) ) );
+					if ( ! $dry_run && function_exists( 'update_option' ) ) {
+						update_option( $k, $clean_v );
+						if ( $clean_v !== $prev_permalink ) {
+							$permalink_changed = true;
+						}
+					}
+					$applied++;
+					continue;
+				}
+				if ( 'woocommerce_price_thousand_sep' === $k || 'woocommerce_price_decimal_sep' === $k ) {
+					$clean_sep = ( ' ' === (string) $v ) ? ' ' : ( is_string( $v ) ? sanitize_text_field( $v ) : $v );
+					if ( ! $dry_run && function_exists( 'update_option' ) ) {
+						update_option( $k, $clean_sep );
+					}
+					$applied++;
+					continue;
+				}
+				if ( ! $dry_run && function_exists( 'update_option' ) ) {
+					update_option( $k, is_string( $v ) ? sanitize_text_field( $v ) : $v );
+				}
+				$applied++;
+			}
+		}
+
+		if ( ! $dry_run && $permalink_changed && function_exists( 'flush_rewrite_rules' ) ) {
+			flush_rewrite_rules( false );
 		}
 
 		return $applied;
@@ -2462,7 +3034,7 @@ class SM_Importer {
 		if ( ! class_exists( 'ZipArchive' ) ) {
 			return array( 'success' => false, 'error' => 'افزونه ZipArchive فعال نیست.' );
 		}
-		$rand_hex  = function_exists( 'random_bytes' ) ? bin2hex( random_bytes( 12 ) ) : substr( hash( 'sha256', uniqid( '', true ) . wp_rand() ), 0, 24 );
+		$rand_hex  = SM_Crypto::secure_random_hex( 12 );
 		$job_id    = 'import_' . gmdate( 'Ymd_His' ) . '_' . $rand_hex;
 		$workspace = SM_Security::prepare_protected_workspace( $job_id );
 
@@ -2512,7 +3084,7 @@ class SM_Importer {
 			SM_Security::cleanup_directory( $workspace );
 			return array( 'success' => false, 'error' => 'فایل manifest.json در بسته یافت نشد.' );
 		}
-		$manifest = json_decode( file_get_contents( $manifest_file ), true );
+		$manifest = json_decode( (string) file_get_contents( $manifest_file ), true );
 		// BUG-02 fix: Reject empty or missing checksums map
 		if ( ! is_array( $manifest ) || empty( $manifest['checksums'] ) || ! is_array( $manifest['checksums'] ) ) {
 			SM_Security::cleanup_directory( $workspace );
@@ -2549,15 +3121,21 @@ class SM_Importer {
 					'error'     => 'رمز عبور واردشده برای رمزگشایی بسته اشتباه است.',
 				);
 			}
-			foreach ( (array) glob( $workspace . '/data/*.json' ) as $df ) {
-				$raw = @file_get_contents( $df );
-				if ( is_string( $raw ) && SM_Crypto::is_encrypted_payload( $raw ) ) {
-					$plain = SM_Crypto::decrypt_string( $raw, $pass );
-					if ( false === $plain ) {
-						SM_Security::cleanup_directory( $workspace );
-						return array( 'success' => false, 'encrypted' => true, 'error' => 'رمزگشایی فایل ناموفق بود: ' . basename( $df ) );
+			$data_files = glob( $workspace . '/data/*.json' );
+			if ( is_array( $data_files ) ) {
+				foreach ( $data_files as $df ) {
+					$raw = @file_get_contents( $df );
+					if ( is_string( $raw ) && SM_Crypto::is_encrypted_payload( $raw ) ) {
+						$plain = SM_Crypto::decrypt_string( $raw, $pass );
+						if ( false === $plain ) {
+							SM_Security::cleanup_directory( $workspace );
+							return array( 'success' => false, 'encrypted' => true, 'error' => 'رمزگشایی فایل ناموفق بود: ' . basename( $df ) );
+						}
+						if ( false === file_put_contents( $df, $plain, LOCK_EX ) ) {
+							SM_Security::cleanup_directory( $workspace );
+							return array( 'success' => false, 'encrypted' => true, 'error' => 'ذخیره فایل رمزگشایی‌شده ناموفق بود: ' . basename( $df ) );
+						}
 					}
-					file_put_contents( $df, $plain, LOCK_EX );
 				}
 			}
 		}
@@ -2643,38 +3221,50 @@ class SM_Importer {
 			$selected_cpts = ( isset( $options['selected_cpts'] ) && is_array( $options['selected_cpts'] ) )
 				? array_values( array_filter( array_map( 'sanitize_key', $options['selected_cpts'] ) ) )
 				: null;
-			file_put_contents( $workspace . '/import-state.json', SM_Security::safe_json_encode( array(
-				'started_at'              => microtime( true ),
-				'allowed_roles'           => $allowed_roles,
-				'dry_run'                 => $dry_run,
-				'batch_size'              => $batch_size,
-				'conflict_policy'         => $conflict_policy,
-				'anonymize_pii'           => ! empty( $options['anonymize_pii'] ),
-				'features'                => $features,
-				'selected_cpts'           => $selected_cpts,
-				'stats'                   => array(
-					'users'         => array( 'created' => 0, 'updated' => 0, 'skipped' => 0, 'blocked' => 0, 'admin_collisions' => 0, 'errors' => 0 ),
-					'wallet'        => 0,
-					'media'         => 0,
-					'products'      => array( 'created' => 0, 'updated' => 0, 'skipped' => 0, 'variations' => 0 ),
-					'posts'         => array( 'created' => 0, 'updated' => 0, 'skipped' => 0 ),
-					'pages'         => array( 'created' => 0, 'updated' => 0, 'skipped' => 0 ),
-					'post_comments' => 0,
-					'custom_posts'  => array( 'created' => 0, 'updated' => 0, 'skipped' => 0, 'terms' => 0, 'errors' => array() ),
-					'reviews'       => 0,
-					'coupons'       => 0,
-					'nav_menus'     => array( 'menus' => 0, 'items' => 0 ),
-					'site_settings' => 0,
-					'orders'        => array( 'created' => 0, 'skipped' => 0, 'notes' => 0, 'refunds' => 0 ),
+			$anon_enabled  = ! empty( $options['anonymize_pii'] );
+			$anon_key      = $anon_enabled ? SM_Crypto::generate_anonymization_key() : '';
+			$init_ok       = file_put_contents( $workspace . '/import-state.json', SM_Security::safe_json_encode( array(
+				'started_at'               => microtime( true ),
+				'allowed_roles'            => $allowed_roles,
+				'dry_run'                  => $dry_run,
+				'batch_size'               => $batch_size,
+				'conflict_policy'          => $conflict_policy,
+				'anonymize_pii'            => $anon_enabled,
+				'anonymization_key'        => $anon_key,
+				'features'                 => $features,
+				'selected_cpts'            => $selected_cpts,
+				'admin_collision_user_ids' => array(),
+				'stats'                    => array(
+					'users'                 => array( 'created' => 0, 'updated' => 0, 'skipped' => 0, 'blocked' => 0, 'admin_collisions' => 0, 'errors' => 0 ),
+					'wallet'                => 0,
+					'media'                 => 0,
+					'products'              => array( 'created' => 0, 'updated' => 0, 'skipped' => 0, 'variations' => 0 ),
+					'posts'                 => array( 'created' => 0, 'updated' => 0, 'skipped' => 0 ),
+					'pages'                 => array( 'created' => 0, 'updated' => 0, 'skipped' => 0 ),
+					'post_comments'         => 0,
+					'post_comments_skipped' => 0,
+					'custom_posts'          => array( 'created' => 0, 'updated' => 0, 'skipped' => 0, 'terms' => 0, 'errors' => array() ),
+					'reviews'               => 0,
+					'reviews_skipped'       => 0,
+					'coupons'               => 0,
+					'coupons_skipped'       => 0,
+					'nav_menus'             => array( 'menus' => 0, 'items' => 0 ),
+					'nav_menus_skipped'     => 0,
+					'site_settings'         => 0,
+					'orders'                => array( 'created' => 0, 'skipped' => 0, 'notes' => 0, 'refunds' => 0 ),
 				),
-				'media_urls'              => array(),
-				'pending_relations'       => array(),
-				'pending_post_parents'    => array(),
-				'pending_page_parents'    => array(),
-				'pending_cpt_parents'     => array(),
-				'imported_cpt_taxonomies' => array(),
+				'media_urls'               => array(),
+				'attachment_id_map'        => array(),
+				'pending_relations'        => array(),
+				'pending_post_parents'     => array(),
+				'pending_page_parents'     => array(),
+				'pending_cpt_parents'      => array(),
+				'pending_redirects'        => array(),
+				'imported_cpt_taxonomies'  => array(),
 			) ), LOCK_EX );
-			$this->mapper->save_to_file( $workspace . '/mapper-state.json' );
+			if ( false === $init_ok || ! $this->mapper->save_to_file( $workspace . '/mapper-state.json' ) ) {
+				return array( 'success' => false, 'error' => 'خطا در ایجاد فایل وضعیت موقت درون‌ریزی روی دیسک.' );
+			}
 			$init_journal = SM_Rollback::empty_journal( $job_id, isset( $manifest_init['source_site'] ) ? (string) $manifest_init['source_site'] : '' );
 			file_put_contents( $workspace . '/rollback-journal.json', SM_Security::safe_json_encode( $init_journal ), LOCK_EX );
 			$init_red = new SM_Redirects();
@@ -2682,13 +3272,18 @@ class SM_Importer {
 			return array( 'success' => true, 'job_id' => $job_id, 'phase' => 'extract', 'next_phase' => 'users', 'next_offset' => 0, 'progress' => 10 );
 		}
 
-		$workspace = SM_Security::prepare_protected_workspace( $job_id );
-		if ( ! file_exists( $workspace . '/import-state.json' ) ) {
+		$upload_probe = wp_upload_dir();
+		$safe_jid     = sanitize_key( $job_id );
+		$probe_dir    = '' !== $safe_jid ? rtrim( SM_Security::normalize_path( $upload_probe['basedir'] ), '/' ) . '/site-mover-tmp/' . $safe_jid : '';
+		if ( '' === $probe_dir || ! file_exists( $probe_dir . '/import-state.json' ) ) {
 			return array( 'success' => false, 'error' => 'وضعیت عملیات درون‌ریزی یافت نشد یا منقضی شده است.' );
 		}
-		$state    = (array) json_decode( (string) file_get_contents( $workspace . '/import-state.json' ), true );
-		$manifest = file_exists( $workspace . '/manifest.json' ) ? (array) json_decode( (string) file_get_contents( $workspace . '/manifest.json' ), true ) : array();
-		$this->mapper->load_from_file( $workspace . '/mapper-state.json' );
+		$workspace = SM_Security::prepare_protected_workspace( $job_id );
+		$state     = (array) json_decode( (string) file_get_contents( $workspace . '/import-state.json' ), true );
+		$manifest  = file_exists( $workspace . '/manifest.json' ) ? (array) json_decode( (string) file_get_contents( $workspace . '/manifest.json' ), true ) : array();
+		if ( file_exists( $workspace . '/mapper-state.json' ) && ! $this->mapper->load_from_file( $workspace . '/mapper-state.json' ) ) {
+			return array( 'success' => false, 'error' => 'فایل نگاشت شناسه‌ها (mapper-state.json) آسیب دیده یا قابل خواندن نیست.' );
+		}
 
 		$this->journal = file_exists( $workspace . '/rollback-journal.json' )
 			? (array) json_decode( (string) file_get_contents( $workspace . '/rollback-journal.json' ), true )
@@ -2705,21 +3300,31 @@ class SM_Importer {
 		$features        = isset( $state['features'] ) ? (array) $state['features'] : SM_Feature_Registry::normalize_selection( null, 'import' );
 		$this->set_conflict_policy( isset( $state['conflict_policy'] ) ? $state['conflict_policy'] : 'skip' );
 		$this->set_anonymize_pii( ! empty( $state['anonymize_pii'] ) );
+		if ( ! empty( $state['anonymization_key'] ) ) {
+			SM_Crypto::set_anonymization_key( (string) $state['anonymization_key'] );
+		}
 		if ( empty( $features['redirect_map'] ) ) {
-			$this->redirects = null;
+			$this->redirects         = null;
+			$this->pending_redirects = null;
+		} else {
+			$this->pending_redirects = isset( $state['pending_redirects'] ) && is_array( $state['pending_redirects'] ) ? $state['pending_redirects'] : array();
 		}
 		$extra_user_meta = isset( $manifest['custom_meta']['user'] ) ? (array) $manifest['custom_meta']['user'] : array();
 		$extra_ord_meta  = isset( $manifest['custom_meta']['order'] ) ? (array) $manifest['custom_meta']['order'] : array();
 
 		$save_runtime = function () use ( $workspace, &$state ) {
-			file_put_contents( $workspace . '/import-state.json', SM_Security::safe_json_encode( $state ), LOCK_EX );
-			$this->mapper->save_to_file( $workspace . '/mapper-state.json' );
+			if ( is_array( $this->pending_redirects ) ) {
+				$state['pending_redirects'] = $this->pending_redirects;
+			}
+			$ok = ( false !== file_put_contents( $workspace . '/import-state.json', SM_Security::safe_json_encode( $state ), LOCK_EX ) );
+			$ok = $this->mapper->save_to_file( $workspace . '/mapper-state.json' ) && $ok;
 			if ( is_array( $this->journal ) ) {
-				file_put_contents( $workspace . '/rollback-journal.json', SM_Security::safe_json_encode( $this->journal ), LOCK_EX );
+				$ok = ( false !== file_put_contents( $workspace . '/rollback-journal.json', SM_Security::safe_json_encode( $this->journal ), LOCK_EX ) ) && $ok;
 			}
 			if ( $this->redirects instanceof SM_Redirects ) {
-				$this->redirects->save_to_file( $workspace . '/redirects.json' );
+				$ok = ( false !== $this->redirects->save_to_file( $workspace . '/redirects.json' ) ) && $ok;
 			}
+			return $ok;
 		};
 
 		$read_json = function ( $rel ) use ( $workspace ) {
@@ -2743,6 +3348,9 @@ class SM_Importer {
 					$state['stats']['users']['skipped']++;
 				} elseif ( 'admin_collision_blocked' === $res['action'] ) {
 					$state['stats']['users']['admin_collisions']++;
+					if ( ! empty( $u['old_id'] ) ) {
+						$state['admin_collision_user_ids'][] = (int) $u['old_id'];
+					}
 				} elseif ( 'error' === $res['action'] ) {
 					$state['stats']['users']['errors'] = ( isset( $state['stats']['users']['errors'] ) ? (int) $state['stats']['users']['errors'] : 0 ) + 1;
 				} else {
@@ -2752,7 +3360,9 @@ class SM_Importer {
 			if ( $chunk['done'] && ! empty( $features['wallet'] ) ) {
 				$state['stats']['wallet'] = $this->import_wallet_transactions( $read_json( 'data/wallet.json' ), $dry_run );
 			}
-			$save_runtime();
+			if ( ! $save_runtime() ) {
+				return array( 'success' => false, 'error' => 'خطا در ذخیره وضعیت موقت درون‌ریزی روی دیسک.' );
+			}
 			return array(
 				'success'     => true,
 				'job_id'      => $job_id,
@@ -2785,20 +3395,44 @@ class SM_Importer {
 				if ( ! SM_Security::is_safe_zip_entry_path( 'media/' . $rel_path ) ) {
 					continue;
 				}
-				$dest = rtrim( SM_Security::normalize_path( $upload['basedir'] ), '/' ) . '/' . $rel_path;
-				wp_mkdir_p( dirname( $dest ) );
-				if ( file_exists( $dest ) && ! empty( $m['sha256'] ) && ! SM_Security::verify_file_sha256( $dest, $m['sha256'] ) ) {
-					$info     = pathinfo( $rel_path );
-					$rel_path = ( '.' !== $info['dirname'] ? $info['dirname'] . '/' : '' ) . $info['filename'] . '-' . substr( $m['sha256'], 0, 8 ) . ( ! empty( $info['extension'] ) ? '.' . $info['extension'] : '' );
-					$dest     = rtrim( SM_Security::normalize_path( $upload['basedir'] ), '/' ) . '/' . $rel_path;
+				$sha = isset( $m['sha256'] ) ? (string) $m['sha256'] : '';
+				// Deduplicate by media hash BEFORE copying a duplicate file to uploads.
+				$new_att_id  = 0;
+				$was_created = false;
+				if ( '' !== $sha && function_exists( 'get_posts' ) ) {
+					$dup_att = get_posts( array(
+						'post_type'        => 'attachment',
+						'post_status'      => array( 'inherit', 'private' ),
+						'meta_key'         => '_sm_source_media_hash',
+						'meta_value'       => $sha,
+						'posts_per_page'   => 1,
+						'fields'           => 'ids',
+						'suppress_filters' => true,
+					) );
+					if ( ! empty( $dup_att ) ) {
+						$cand_att_id = (int) $dup_att[0];
+						$cand_file   = function_exists( 'get_attached_file' ) ? get_attached_file( $cand_att_id ) : '';
+						if ( is_string( $cand_file ) && '' !== $cand_file && file_exists( $cand_file ) ) {
+							$new_att_id = $cand_att_id;
+						}
+					}
 				}
-				$was_new_file = ! file_exists( $dest );
-				if ( $was_new_file ) {
-					copy( $src, $dest );
+				if ( $new_att_id <= 0 ) {
+					$dest = rtrim( SM_Security::normalize_path( $upload['basedir'] ), '/' ) . '/' . $rel_path;
+					wp_mkdir_p( dirname( $dest ) );
+					if ( file_exists( $dest ) && '' !== $sha && ! SM_Security::verify_file_sha256( $dest, $sha ) ) {
+						$info     = pathinfo( $rel_path );
+						$rel_path = ( '.' !== $info['dirname'] ? $info['dirname'] . '/' : '' ) . $info['filename'] . '-' . substr( $sha, 0, 8 ) . ( ! empty( $info['extension'] ) ? '.' . $info['extension'] : '' );
+						$dest     = rtrim( SM_Security::normalize_path( $upload['basedir'] ), '/' ) . '/' . $rel_path;
+					}
+					if ( ! file_exists( $dest ) && ! @copy( $src, $dest ) ) {
+						$this->logger->warning( 'Media copy failed', array( 'rel_path' => $rel_path ) );
+						continue;
+					}
+					$new_att_id = $this->register_media_attachment( $dest, $m['title'], $m['alt'], $sha, isset( $m['caption'] ) ? $m['caption'] : '', isset( $m['description'] ) ? $m['description'] : '', $was_created );
 				}
-				$new_att_id = $this->register_media_attachment( $dest, $m['title'], $m['alt'], isset( $m['sha256'] ) ? $m['sha256'] : '', isset( $m['caption'] ) ? $m['caption'] : '', isset( $m['description'] ) ? $m['description'] : '' );
 				if ( $new_att_id > 0 ) {
-					if ( $was_new_file ) {
+					if ( $was_created ) {
 						$this->track_created( 'media', (int) $new_att_id );
 					}
 					$old_ids_list = ! empty( $m['old_attachment_ids'] ) ? (array) $m['old_attachment_ids'] : ( ! empty( $m['old_attachment_id'] ) ? array( $m['old_attachment_id'] ) : array() );
@@ -2821,6 +3455,9 @@ class SM_Importer {
 				foreach ( (array) $state['media_urls'] as $ou => $nu ) {
 					$remapper->register_media_url( $ou, $nu );
 				}
+				foreach ( (array) ( isset( $state['attachment_id_map'] ) ? $state['attachment_id_map'] : array() ) as $oaid => $naid ) {
+					$remapper->register_attachment_id( $oaid, $naid );
+				}
 				$this->ensure_attribute_taxonomies( $read_json( 'data/attributes.json' ), $dry_run );
 				if ( ! $dry_run && function_exists( 'wp_insert_term' ) ) {
 					if ( function_exists( 'wp_defer_term_counting' ) ) {
@@ -2828,32 +3465,41 @@ class SM_Importer {
 					}
 					try {
 					foreach ( self::sort_terms_hierarchically( $read_json( 'data/taxonomies.json' ) ) as $t ) {
-						$parent_new   = $t['parent'] > 0 ? $this->mapper->get( 'term', $t['parent'] ) : 0;
-						$term_id      = 0;
-						$decoded_slug = $this->safe_slug( isset( $t['slug'] ) ? $t['slug'] : '' );
-						$inserted     = wp_insert_term( $t['name'], $t['taxonomy'], array(
+						$t_tax = sanitize_key( (string) $t['taxonomy'] );
+						if ( '' === $t_tax ) {
+							continue;
+						}
+						if ( function_exists( 'taxonomy_exists' ) && ! taxonomy_exists( $t_tax ) && function_exists( 'register_taxonomy' ) ) {
+							register_taxonomy( $t_tax, array( 'post', 'product' ), array( 'public' => true, 'show_ui' => true, 'hierarchical' => 'post_tag' !== $t_tax && 'product_tag' !== $t_tax ) );
+						}
+						$parent_new        = $t['parent'] > 0 ? $this->mapper->get( 'term', $t['parent'] ) : 0;
+						$term_id           = 0;
+						$was_existing_term = false;
+						$decoded_slug      = $this->safe_slug( isset( $t['slug'] ) ? $t['slug'] : '' );
+						$inserted          = wp_insert_term( $t['name'], $t_tax, array(
 							'slug'        => $decoded_slug,
 							'parent'      => $parent_new,
 							'description' => ! empty( $features['remap_urls'] ) ? $remapper->remap_content( $t['description'] ) : $t['description'],
 						) );
 						if ( ! is_wp_error( $inserted ) && isset( $inserted['term_id'] ) ) {
 							$term_id = (int) $inserted['term_id'];
-							$this->track_created( 'terms', array( 'term_id' => $term_id, 'taxonomy' => (string) $t['taxonomy'] ) );
+							$this->track_created( 'terms', array( 'term_id' => $term_id, 'taxonomy' => $t_tax ) );
 						} elseif ( is_wp_error( $inserted ) && 'term_exists' === $inserted->get_error_code() ) {
-							$err_tid = $inserted->get_error_data();
+							$was_existing_term = true;
+							$err_tid           = $inserted->get_error_data();
 							if ( is_numeric( $err_tid ) && (int) $err_tid > 0 ) {
 								$term_id = (int) $err_tid;
 							} elseif ( function_exists( 'get_term_by' ) ) {
-								$existing_term = get_term_by( 'slug', $decoded_slug, $t['taxonomy'] );
+								$existing_term = get_term_by( 'slug', $decoded_slug, $t_tax );
 								if ( ! $existing_term && '' !== (string) $t['slug'] ) {
-									$existing_term = get_term_by( 'slug', $t['slug'], $t['taxonomy'] );
+									$existing_term = get_term_by( 'slug', $t['slug'], $t_tax );
 								}
 								if ( $existing_term && ! is_wp_error( $existing_term ) ) {
 									$term_id = (int) $existing_term->term_id;
 								}
 							}
 							if ( $term_id > 0 && 'update' === $this->conflict_policy && function_exists( 'wp_update_term' ) ) {
-								wp_update_term( $term_id, $t['taxonomy'], array(
+								wp_update_term( $term_id, $t_tax, array(
 									'name'        => $t['name'],
 									'parent'      => $parent_new !== $term_id ? $parent_new : 0,
 									'description' => ! empty( $features['remap_urls'] ) ? $remapper->remap_content( $t['description'] ) : $t['description'],
@@ -2862,15 +3508,22 @@ class SM_Importer {
 						}
 						if ( $term_id > 0 ) {
 							$this->mapper->set( 'term', $t['old_id'], $term_id );
+							if ( $was_existing_term && 'skip' === $this->conflict_policy ) {
+								continue;
+							}
+							$t_merge = ( $was_existing_term && 'merge_meta' === $this->conflict_policy );
 							if ( ! empty( $t['thumbnail_id'] ) && function_exists( 'update_term_meta' ) ) {
 								$nt = $this->mapper->get( 'media', $t['thumbnail_id'] );
-								if ( $nt > 0 ) {
+								if ( $nt > 0 && ( ! $t_merge || $this->is_meta_empty( get_term_meta( $term_id, 'thumbnail_id', true ) ) ) ) {
 									update_term_meta( $term_id, 'thumbnail_id', $nt );
 								}
 							}
 							if ( ! empty( $t['custom_meta'] ) && is_array( $t['custom_meta'] ) ) {
 								foreach ( $t['custom_meta'] as $tmk => $tmv ) {
 									if ( SM_Meta_Filter::is_blocked_key( $tmk ) ) {
+										continue;
+									}
+									if ( $t_merge && function_exists( 'get_term_meta' ) && ! $this->is_meta_empty( get_term_meta( $term_id, $tmk, true ) ) ) {
 										continue;
 									}
 									$tval = SM_Security::safe_unserialize( $tmv );
@@ -2887,7 +3540,9 @@ class SM_Importer {
 				}
 			}
 
-			$save_runtime();
+			if ( ! $save_runtime() ) {
+				return array( 'success' => false, 'error' => 'خطا در ذخیره وضعیت موقت درون‌ریزی روی دیسک.' );
+			}
 			return array(
 				'success'     => true,
 				'job_id'      => $job_id,
@@ -2924,7 +3579,9 @@ class SM_Importer {
 			if ( $chunk['done'] && ! $dry_run ) {
 				$this->apply_pending_product_relations( $pending );
 			}
-			$save_runtime();
+			if ( ! $save_runtime() ) {
+				return array( 'success' => false, 'error' => 'خطا در ذخیره وضعیت موقت درون‌ریزی روی دیسک.' );
+			}
 			return array(
 				'success'     => true,
 				'job_id'      => $job_id,
@@ -2959,7 +3616,9 @@ class SM_Importer {
 			if ( $chunk['done'] && ! $dry_run ) {
 				$this->apply_pending_post_parents( $pending_post_p );
 			}
-			$save_runtime();
+			if ( ! $save_runtime() ) {
+				return array( 'success' => false, 'error' => 'خطا در ذخیره وضعیت موقت درون‌ریزی روی دیسک.' );
+			}
 			return array(
 				'success'     => true,
 				'job_id'      => $job_id,
@@ -2976,7 +3635,7 @@ class SM_Importer {
 			if ( empty( $features['pages'] ) ) {
 				return array( 'success' => true, 'job_id' => $job_id, 'phase' => 'pages', 'next_phase' => 'custom_posts', 'next_offset' => 0, 'progress' => 68 );
 			}
-			$all_pages = $read_json( 'data/pages.json' );
+			$all_pages = self::sort_pages_hierarchically( $read_json( 'data/pages.json' ) );
 			$chunk     = SM_Exporter::slice_batch( $all_pages, $offset, $batch_size );
 			$remapper  = new SM_URL_Remapper( isset( $manifest['source_site'] ) ? $manifest['source_site'] : '', site_url() );
 			foreach ( (array) $state['media_urls'] as $ou => $nu ) {
@@ -2994,7 +3653,9 @@ class SM_Importer {
 			if ( $chunk['done'] && ! $dry_run ) {
 				$this->apply_pending_page_parents( $pending_pp );
 			}
-			$save_runtime();
+			if ( ! $save_runtime() ) {
+				return array( 'success' => false, 'error' => 'خطا در ذخیره وضعیت موقت درون‌ریزی روی دیسک.' );
+			}
 			return array(
 				'success'     => true,
 				'job_id'      => $job_id,
@@ -3042,7 +3703,9 @@ class SM_Importer {
 			if ( $chunk['done'] && ! $dry_run ) {
 				$this->apply_pending_cpt_parents( $pending_parents );
 			}
-			$save_runtime();
+			if ( ! $save_runtime() ) {
+				return array( 'success' => false, 'error' => 'خطا در ذخیره وضعیت موقت درون‌ریزی روی دیسک.' );
+			}
 			return array(
 				'success'     => true,
 				'job_id'      => $job_id,
@@ -3061,21 +3724,31 @@ class SM_Importer {
 				$remapper->register_media_url( $ou, $nu );
 			}
 			if ( ! empty( $features['reviews'] ) ) {
-				$state['stats']['reviews'] = $this->import_reviews( $read_json( 'data/reviews.json' ), $dry_run );
+				$rev_skip = 0;
+				$state['stats']['reviews']         = $this->import_reviews( $read_json( 'data/reviews.json' ), $dry_run, $rev_skip );
+				$state['stats']['reviews_skipped'] = $rev_skip;
 			}
 			if ( ! empty( $features['post_comments'] ) ) {
-				$state['stats']['post_comments'] = $this->import_post_comments( $read_json( 'data/post_comments.json' ), $dry_run );
+				$pc_skip = 0;
+				$state['stats']['post_comments']         = $this->import_post_comments( $read_json( 'data/post_comments.json' ), $dry_run, $pc_skip );
+				$state['stats']['post_comments_skipped'] = $pc_skip;
 			}
 			if ( ! empty( $features['coupons'] ) ) {
-				$state['stats']['coupons'] = $this->import_coupons( $read_json( 'data/coupons.json' ), $dry_run );
+				$cp_skip = 0;
+				$state['stats']['coupons']         = $this->import_coupons( $read_json( 'data/coupons.json' ), $dry_run, $cp_skip );
+				$state['stats']['coupons_skipped'] = $cp_skip;
 			}
 			if ( ! empty( $features['nav_menus'] ) ) {
-				$state['stats']['nav_menus'] = $this->import_nav_menus( $read_json( 'data/nav_menus.json' ), $remapper, $dry_run, $features );
+				$nm_skip = 0;
+				$state['stats']['nav_menus']         = $this->import_nav_menus( $read_json( 'data/nav_menus.json' ), $remapper, $dry_run, $features, $nm_skip );
+				$state['stats']['nav_menus_skipped'] = $nm_skip;
 			}
 			if ( ! empty( $features['site_settings'] ) ) {
 				$state['stats']['site_settings'] = $this->import_site_settings( $read_json( 'data/site_settings.json' ), $dry_run );
 			}
-			$save_runtime();
+			if ( ! $save_runtime() ) {
+				return array( 'success' => false, 'error' => 'خطا در ذخیره وضعیت موقت درون‌ریزی روی دیسک.' );
+			}
 			return array( 'success' => true, 'job_id' => $job_id, 'phase' => 'extras', 'next_phase' => 'orders', 'next_offset' => 0, 'progress' => 78 );
 		}
 
@@ -3090,7 +3763,9 @@ class SM_Importer {
 			$state['stats']['orders']['skipped'] += $os['skipped'];
 			$state['stats']['orders']['notes']   += $os['notes'];
 			$state['stats']['orders']['refunds'] += $os['refunds'];
-			$save_runtime();
+			if ( ! $save_runtime() ) {
+				return array( 'success' => false, 'error' => 'خطا در ذخیره وضعیت موقت درون‌ریزی روی دیسک.' );
+			}
 			return array(
 				'success'     => true,
 				'job_id'      => $job_id,
@@ -3105,6 +3780,17 @@ class SM_Importer {
 
 		if ( ! $dry_run && ! empty( $features['sync_wc_stats'] ) ) {
 			$this->recalculate_woocommerce_stats( isset( $state['imported_cpt_taxonomies'] ) ? (array) $state['imported_cpt_taxonomies'] : array() );
+		}
+
+		// Resolve deferred 301 redirects AFTER parents, taxonomies, site_settings, and rewrite flush.
+		if ( $this->redirects instanceof SM_Redirects && ! empty( $this->pending_redirects ) && is_array( $this->pending_redirects ) ) {
+			$deferred = $this->pending_redirects;
+			$this->pending_redirects = null;
+			foreach ( $deferred as $pr ) {
+				if ( is_array( $pr ) && ! empty( $pr['old_path'] ) && ! empty( $pr['post_id'] ) ) {
+					$this->track_post_redirect( (string) $pr['old_path'], (int) $pr['post_id'], isset( $pr['entity_type'] ) ? (string) $pr['entity_type'] : 'post' );
+				}
+			}
 		}
 
 		$st               = isset( $state['stats'] ) ? $state['stats'] : array();
@@ -3125,10 +3811,12 @@ class SM_Importer {
 				? array( 'status' => 'DRY_RUN', 'verified_count' => (int) $st['users']['created'] + ( isset( $st['users']['updated'] ) ? (int) $st['users']['updated'] : 0 ) + (int) $st['users']['skipped'], 'errors' => array() )
 				: $verifier->verify_imported_users( $users_data, $allowed_roles, array( 'users_enabled' => ! empty( $features['users'] ) ) );
 
+			$collision_set = array_flip( array_map( 'intval', isset( $state['admin_collision_user_ids'] ) ? (array) $state['admin_collision_user_ids'] : array() ) );
 			$eligible_cids = array();
 			foreach ( (array) $users_data as $ud ) {
-				if ( ! empty( $ud['old_id'] ) && SM_Security::is_user_eligible_for_migration( $ud, $allowed_roles ) && $this->mapper->get( 'user', (int) $ud['old_id'] ) > 0 ) {
-					$eligible_cids[] = (int) $ud['old_id'];
+				$u_oid = ! empty( $ud['old_id'] ) ? (int) $ud['old_id'] : 0;
+				if ( $u_oid > 0 && ! isset( $collision_set[ $u_oid ] ) && SM_Security::is_user_eligible_for_migration( $ud, $allowed_roles ) ) {
+					$eligible_cids[] = $u_oid;
 				}
 			}
 
@@ -3144,8 +3832,21 @@ class SM_Importer {
 					)
 				) : array( 'status' => 'SKIPPED', 'errors' => array() ) );
 
+			$expected_counts = isset( $manifest['counts'] ) && is_array( $manifest['counts'] ) ? $manifest['counts'] : array();
+			if ( array_key_exists( 'selected_cpts', $state ) && is_array( $state['selected_cpts'] ) ) {
+				$sel_set  = array_flip( $state['selected_cpts'] );
+				$sel_cnt  = 0;
+				foreach ( $read_json( 'data/custom_posts.json' ) as $cp_row ) {
+					$cp_pt = isset( $cp_row['post_type'] ) ? sanitize_key( (string) $cp_row['post_type'] ) : '';
+					if ( isset( $sel_set[ $cp_pt ] ) ) {
+						$sel_cnt++;
+					}
+				}
+				$expected_counts['custom_posts'] = $sel_cnt;
+			}
+
 			$summary_audit = $verifier->verify_import_summary(
-				isset( $manifest['counts'] ) ? $manifest['counts'] : array(),
+				$expected_counts,
 				array(
 					'users'         => (int) $st['users']['created'] + ( isset( $st['users']['updated'] ) ? (int) $st['users']['updated'] : 0 ) + (int) $st['users']['skipped'] + ( isset( $st['users']['blocked'] ) ? (int) $st['users']['blocked'] : 0 ) + ( isset( $st['users']['admin_collisions'] ) ? (int) $st['users']['admin_collisions'] : 0 ),
 					'products'      => (int) $st['products']['created'] + ( isset( $st['products']['updated'] ) ? (int) $st['products']['updated'] : 0 ) + (int) $st['products']['skipped'],
@@ -3154,10 +3855,10 @@ class SM_Importer {
 					'custom_posts'  => isset( $st['custom_posts'] ) ? (int) $st['custom_posts']['created'] + ( isset( $st['custom_posts']['updated'] ) ? (int) $st['custom_posts']['updated'] : 0 ) + (int) $st['custom_posts']['skipped'] : 0,
 					'orders'        => (int) $st['orders']['created'] + (int) $st['orders']['skipped'],
 					'media'         => (int) $st['media'],
-					'reviews'       => isset( $st['reviews'] ) ? (int) $st['reviews'] : 0,
-					'coupons'       => isset( $st['coupons'] ) ? (int) $st['coupons'] : 0,
-					'post_comments' => isset( $st['post_comments'] ) ? (int) $st['post_comments'] : 0,
-					'nav_menus'     => isset( $st['nav_menus']['menus'] ) ? (int) $st['nav_menus']['menus'] : 0,
+					'reviews'       => ( isset( $st['reviews'] ) ? (int) $st['reviews'] : 0 ) + ( isset( $st['reviews_skipped'] ) ? (int) $st['reviews_skipped'] : 0 ),
+					'coupons'       => ( isset( $st['coupons'] ) ? (int) $st['coupons'] : 0 ) + ( isset( $st['coupons_skipped'] ) ? (int) $st['coupons_skipped'] : 0 ),
+					'post_comments' => ( isset( $st['post_comments'] ) ? (int) $st['post_comments'] : 0 ) + ( isset( $st['post_comments_skipped'] ) ? (int) $st['post_comments_skipped'] : 0 ),
+					'nav_menus'     => ( isset( $st['nav_menus']['menus'] ) ? (int) $st['nav_menus']['menus'] : 0 ) + ( isset( $st['nav_menus_skipped'] ) ? (int) $st['nav_menus_skipped'] : 0 ),
 				),
 				$features
 			);
@@ -3188,8 +3889,11 @@ class SM_Importer {
 				$total_tracked += is_array( $blist ) ? count( $blist ) : 0;
 			}
 			if ( $total_tracked > 0 ) {
-				SM_Rollback::save_journal( $this->journal );
-				$saved_journal_id = (string) $this->journal['journal_id'];
+				if ( SM_Rollback::save_journal( $this->journal ) ) {
+					$saved_journal_id = (string) $this->journal['journal_id'];
+				} else {
+					$this->logger->warning( 'Rollback journal could not be saved', array( 'journal_id' => (string) $this->journal['journal_id'] ) );
+				}
 			}
 		}
 

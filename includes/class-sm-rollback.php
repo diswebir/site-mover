@@ -14,10 +14,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class SM_Rollback {
 
-	const OPTION_HISTORY  = 'sm_migration_history';
-	const OPTION_JOURNALS = 'sm_import_journals';
-	const MAX_HISTORY     = 50;
-	const MAX_JOURNALS    = 15;
+	const OPTION_HISTORY        = 'sm_migration_history';
+	const OPTION_JOURNALS       = 'sm_import_journals';
+	const OPTION_JOURNAL_PREFIX = 'sm_import_journal_';
+	const MAX_HISTORY           = 50;
+	const MAX_JOURNALS          = 15;
 
 	/**
 	 * Append a run entry to the persistent Migration History log.
@@ -36,7 +37,8 @@ class SM_Rollback {
 			if ( is_object( $u ) && ! empty( $u->user_login ) ) {
 				$actor = (string) $u->user_login;
 			}
-		} elseif ( defined( 'WP_CLI' ) && WP_CLI ) {
+		}
+		if ( 'system' === $actor && defined( 'WP_CLI' ) && WP_CLI ) {
 			$actor = 'wp-cli';
 		}
 
@@ -100,12 +102,14 @@ class SM_Rollback {
 				'menu_items'  => array(),
 				'comments'    => array(),
 				'orders'      => array(),
+				'wallet_tx'   => array(),
 			),
 		);
 	}
 
 	/**
 	 * Persist a rollback journal so the user can undo the import later.
+	 * Stores heavy entity ID lists in per-journal options to avoid bloating OPTION_JOURNALS.
 	 */
 	public static function save_journal( $journal ) {
 		if ( ! function_exists( 'get_option' ) || ! function_exists( 'update_option' ) || ! is_array( $journal ) || empty( $journal['journal_id'] ) ) {
@@ -115,19 +119,62 @@ class SM_Rollback {
 		if ( ! is_array( $all ) ) {
 			$all = array();
 		}
-		$jid = sanitize_key( (string) $journal['journal_id'] );
-		$all[ $jid ] = $journal;
+		$jid      = sanitize_key( (string) $journal['journal_id'] );
+		$entities = isset( $journal['entities'] ) && is_array( $journal['entities'] ) ? $journal['entities'] : array();
+		$counts   = array();
+		$total    = 0;
+		foreach ( $entities as $k => $list ) {
+			$c            = is_array( $list ) ? count( $list ) : 0;
+			$counts[ $k ] = $c;
+			$total       += $c;
+		}
+		$ent_key  = self::OPTION_JOURNAL_PREFIX . $jid;
+		$ent_ok   = (bool) update_option( $ent_key, $entities, false ) || ( get_option( $ent_key, null ) === $entities );
+		if ( ! $ent_ok ) {
+			return false;
+		}
+		$summary_entry = array(
+			'journal_id'  => $jid,
+			'created_at'  => isset( $journal['created_at'] ) ? (string) $journal['created_at'] : gmdate( 'Y-m-d H:i:s' ) . ' UTC',
+			'source_site' => isset( $journal['source_site'] ) ? (string) $journal['source_site'] : '',
+			'rolled_back' => ! empty( $journal['rolled_back'] ),
+			'rolled_at'   => isset( $journal['rolled_at'] ) ? (string) $journal['rolled_at'] : '',
+			'total_items' => $total,
+			'counts'      => $counts,
+			'split'       => true,
+		);
+		$prev_keys   = array_keys( $all );
+		$all[ $jid ] = $summary_entry;
 		if ( count( $all ) > self::MAX_JOURNALS ) {
 			$all = array_slice( $all, -self::MAX_JOURNALS, self::MAX_JOURNALS, true );
 		}
-		update_option( self::OPTION_JOURNALS, $all, false );
-		return true;
+		$kept_keys = array_keys( $all );
+		$evicted   = array_diff( $prev_keys, $kept_keys );
+		$idx_ok    = (bool) update_option( self::OPTION_JOURNALS, $all, false ) || ( get_option( self::OPTION_JOURNALS, null ) === $all );
+		if ( $idx_ok && function_exists( 'delete_option' ) ) {
+			foreach ( $evicted as $ejid ) {
+				delete_option( self::OPTION_JOURNAL_PREFIX . sanitize_key( (string) $ejid ) );
+			}
+		}
+		return $idx_ok;
 	}
 
 	public static function get_journal( $journal_id ) {
 		$all = function_exists( 'get_option' ) ? get_option( self::OPTION_JOURNALS, array() ) : array();
 		$jid = sanitize_key( (string) $journal_id );
-		return ( is_array( $all ) && isset( $all[ $jid ] ) && is_array( $all[ $jid ] ) ) ? $all[ $jid ] : null;
+		if ( ! is_array( $all ) || ! isset( $all[ $jid ] ) || ! is_array( $all[ $jid ] ) ) {
+			return null;
+		}
+		$journal = $all[ $jid ];
+		if ( ! empty( $journal['split'] ) || ! isset( $journal['entities'] ) ) {
+			$split_ent = get_option( self::OPTION_JOURNAL_PREFIX . $jid, null );
+			if ( is_array( $split_ent ) ) {
+				$journal['entities'] = $split_ent;
+			} elseif ( ! isset( $journal['entities'] ) ) {
+				$journal['entities'] = array();
+			}
+		}
+		return $journal;
 	}
 
 	public static function list_journals() {
@@ -137,13 +184,18 @@ class SM_Rollback {
 		}
 		$out = array();
 		foreach ( array_reverse( $all, true ) as $jid => $j ) {
-			$ent    = isset( $j['entities'] ) && is_array( $j['entities'] ) ? $j['entities'] : array();
-			$counts = array();
-			$total  = 0;
-			foreach ( $ent as $k => $list ) {
-				$c            = is_array( $list ) ? count( $list ) : 0;
-				$counts[ $k ] = $c;
-				$total       += $c;
+			if ( isset( $j['counts'], $j['total_items'] ) && ! isset( $j['entities'] ) ) {
+				$counts = is_array( $j['counts'] ) ? $j['counts'] : array();
+				$total  = (int) $j['total_items'];
+			} else {
+				$ent    = isset( $j['entities'] ) && is_array( $j['entities'] ) ? $j['entities'] : array();
+				$counts = array();
+				$total  = 0;
+				foreach ( $ent as $k => $list ) {
+					$c            = is_array( $list ) ? count( $list ) : 0;
+					$counts[ $k ] = $c;
+					$total       += $c;
+				}
 			}
 			$out[] = array(
 				'journal_id'  => $jid,
@@ -163,6 +215,9 @@ class SM_Rollback {
 	 * Never deletes administrators or entities that pre-existed before the import.
 	 */
 	public static function execute_rollback( $journal_id, $dry_run = false ) {
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 0 );
+		}
 		$journal = self::get_journal( $journal_id );
 		if ( ! $journal ) {
 			return array( 'success' => false, 'message' => 'ژورنال بازگردانی با این شناسه یافت نشد.' );
@@ -186,9 +241,12 @@ class SM_Rollback {
 			'terms'        => 0,
 			'media'        => 0,
 			'users'        => 0,
+			'wallet_tx'    => 0,
 		);
 
-		// 1. Orders (HPOS & Legacy safe via wc_get_order)
+		$touched_customers = array();
+
+		// 1. Orders (HPOS & Legacy safe via wc_get_order; never call wp_delete_post on non-order post IDs)
 		foreach ( (array) ( isset( $ent['orders'] ) ? $ent['orders'] : array() ) as $oid ) {
 			$oid = (int) $oid;
 			if ( $oid <= 0 ) {
@@ -201,13 +259,63 @@ class SM_Rollback {
 			if ( function_exists( 'wc_get_order' ) ) {
 				$ord = wc_get_order( $oid );
 				if ( is_object( $ord ) && method_exists( $ord, 'delete' ) ) {
-					$ord->delete( true );
-					$removed['orders']++;
+					if ( method_exists( $ord, 'get_customer_id' ) ) {
+						$ocid = (int) $ord->get_customer_id();
+						if ( $ocid > 0 ) {
+							$touched_customers[ $ocid ] = true;
+						}
+					}
+					if ( method_exists( $ord, 'get_refunds' ) ) {
+						foreach ( (array) $ord->get_refunds() as $ref ) {
+							if ( is_object( $ref ) && method_exists( $ref, 'delete' ) ) {
+								$ref->delete( true );
+							}
+						}
+					}
+					if ( $ord->delete( true ) ) {
+						$removed['orders']++;
+					}
 					continue;
 				}
 			}
-			if ( function_exists( 'wp_delete_post' ) && wp_delete_post( $oid, true ) ) {
+			if ( function_exists( 'wp_delete_post' ) && function_exists( 'get_post_type' ) && 'shop_order' === get_post_type( $oid ) && wp_delete_post( $oid, true ) ) {
 				$removed['orders']++;
+			}
+		}
+		if ( ! $dry_run && ! empty( $touched_customers ) && function_exists( 'delete_user_meta' ) ) {
+			foreach ( array_keys( $touched_customers ) as $ocid ) {
+				delete_user_meta( $ocid, '_order_count' );
+				delete_user_meta( $ocid, '_money_spent' );
+			}
+		}
+
+		// 1b. Wallet transactions
+		$wallet_tx_list = (array) ( isset( $ent['wallet_tx'] ) ? $ent['wallet_tx'] : array() );
+		if ( ! empty( $wallet_tx_list ) ) {
+			global $wpdb;
+			$has_wt = false;
+			$wtbl   = '';
+			if ( ! $dry_run && isset( $wpdb ) && method_exists( $wpdb, 'get_var' ) && method_exists( $wpdb, 'query' ) ) {
+				$wtbl   = $wpdb->prefix . 'woo_wallet_transactions';
+				$wlike  = method_exists( $wpdb, 'esc_like' ) ? $wpdb->esc_like( $wtbl ) : $wtbl;
+				$has_wt = ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wlike ) ) === $wtbl );
+			}
+			foreach ( $wallet_tx_list as $tx_id ) {
+				$tx_id = (int) $tx_id;
+				if ( $tx_id <= 0 ) {
+					continue;
+				}
+				if ( $dry_run ) {
+					$removed['wallet_tx']++;
+					continue;
+				}
+				if ( $has_wt ) {
+					$safe_wtbl = esc_sql( $wtbl );
+					$del       = $wpdb->query( $wpdb->prepare( "DELETE FROM `{$safe_wtbl}` WHERE transaction_id = %d", $tx_id ) );
+					if ( $del && $del > 0 ) {
+						$removed['wallet_tx']++;
+					}
+				}
 			}
 		}
 
@@ -254,11 +362,13 @@ class SM_Rollback {
 				continue;
 			}
 			if ( function_exists( 'wp_delete_nav_menu' ) ) {
-				wp_delete_nav_menu( $mid );
-				$removed['nav_menus']++;
+				if ( true === wp_delete_nav_menu( $mid ) ) {
+					$removed['nav_menus']++;
+				}
 			} elseif ( function_exists( 'wp_delete_term' ) ) {
-				wp_delete_term( $mid, 'nav_menu' );
-				$removed['nav_menus']++;
+				if ( true === wp_delete_term( $mid, 'nav_menu' ) ) {
+					$removed['nav_menus']++;
+				}
 			}
 		}
 
@@ -274,7 +384,7 @@ class SM_Rollback {
 				$removed['terms']++;
 				continue;
 			}
-			if ( function_exists( 'wp_delete_term' ) && ! is_wp_error( wp_delete_term( $tid, $tax ) ) ) {
+			if ( function_exists( 'wp_delete_term' ) && true === wp_delete_term( $tid, $tax ) ) {
 				$removed['terms']++;
 			}
 		}
@@ -289,19 +399,42 @@ class SM_Rollback {
 				$removed['media']++;
 				continue;
 			}
-			if ( function_exists( 'wp_delete_attachment' ) && wp_delete_attachment( $aid, true ) ) {
-				$removed['media']++;
-			} elseif ( function_exists( 'wp_delete_post' ) && wp_delete_post( $aid, true ) ) {
+			if ( function_exists( 'wp_delete_attachment' ) ) {
+				if ( wp_delete_attachment( $aid, true ) ) {
+					$removed['media']++;
+				}
+			} elseif ( function_exists( 'wp_delete_post' ) && ( ! function_exists( 'get_post_type' ) || 'attachment' === get_post_type( $aid ) ) && wp_delete_post( $aid, true ) ) {
 				$removed['media']++;
 			}
 		}
 
-		// 7. Non-admin Users ONLY (strict role guard — never delete administrators/super_admins!)
+		// 7. Non-admin Users ONLY (strict role/capability/current-user/Multisite guard)
 		$users_list = (array) ( isset( $ent['users'] ) ? $ent['users'] : array() );
-		if ( ! $dry_run && ! empty( $users_list ) && defined( 'ABSPATH' ) && ! function_exists( 'wp_delete_user' ) ) {
-			$user_inc = ABSPATH . 'wp-admin/includes/user.php';
-			if ( file_exists( $user_inc ) ) {
-				require_once $user_inc;
+		$is_ms      = function_exists( 'is_multisite' ) && is_multisite();
+		if ( ! $dry_run && ! empty( $users_list ) && defined( 'ABSPATH' ) ) {
+			if ( ! function_exists( 'wp_delete_user' ) ) {
+				$user_inc = ABSPATH . 'wp-admin/includes/user.php';
+				if ( file_exists( $user_inc ) ) {
+					require_once $user_inc;
+				}
+			}
+			if ( $is_ms && ! function_exists( 'wpmu_delete_user' ) ) {
+				$ms_inc = ABSPATH . 'wp-admin/includes/ms.php';
+				if ( file_exists( $ms_inc ) ) {
+					require_once $ms_inc;
+				}
+			}
+		}
+		$current_uid = function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
+		$reassign_id = $current_uid > 0 ? $current_uid : 0;
+		if ( ! $dry_run && ! $is_ms && $reassign_id <= 0 && ! empty( $users_list ) && function_exists( 'get_users' ) ) {
+			$admins = get_users( array(
+				'role'   => 'administrator',
+				'number' => 1,
+				'fields' => 'ID',
+			) );
+			if ( ! empty( $admins ) ) {
+				$reassign_id = is_object( $admins[0] ) ? (int) $admins[0]->ID : (int) $admins[0];
 			}
 		}
 		foreach ( $users_list as $uid ) {
@@ -309,13 +442,23 @@ class SM_Rollback {
 			if ( $uid <= 0 ) {
 				continue;
 			}
-			$uobj = function_exists( 'get_userdata' ) ? get_userdata( $uid ) : ( function_exists( 'get_user_by' ) ? get_user_by( 'id', $uid ) : null );
+			if ( $current_uid > 0 && $uid === $current_uid ) {
+				continue;
+			}
+			$lookup_exists = function_exists( 'get_userdata' ) || function_exists( 'get_user_by' );
+			$uobj          = function_exists( 'get_userdata' ) ? get_userdata( $uid ) : ( function_exists( 'get_user_by' ) ? get_user_by( 'id', $uid ) : null );
+			if ( $lookup_exists && ! $uobj ) {
+				continue;
+			}
 			if ( $uobj ) {
 				$uroles = isset( $uobj->roles ) ? (array) $uobj->roles : array();
 				if ( ! empty( array_intersect( $uroles, SM_Security::FORBIDDEN_DEFAULT_ROLES ) ) ) {
 					continue;
 				}
-				if ( function_exists( 'is_multisite' ) && is_multisite() && function_exists( 'is_super_admin' ) && is_super_admin( $uid ) ) {
+				if ( function_exists( 'user_can' ) && user_can( $uid, 'manage_options' ) ) {
+					continue;
+				}
+				if ( $is_ms && function_exists( 'is_super_admin' ) && is_super_admin( $uid ) ) {
 					continue;
 				}
 			}
@@ -323,8 +466,22 @@ class SM_Rollback {
 				$removed['users']++;
 				continue;
 			}
-			if ( function_exists( 'wp_delete_user' ) && wp_delete_user( $uid ) ) {
-				$removed['users']++;
+			if ( $is_ms ) {
+				$blogs = function_exists( 'get_blogs_of_user' ) ? get_blogs_of_user( $uid ) : array();
+				if ( is_array( $blogs ) && count( $blogs ) > 1 && function_exists( 'remove_user_from_blog' ) && function_exists( 'get_current_blog_id' ) ) {
+					if ( true === remove_user_from_blog( $uid, get_current_blog_id() ) ) {
+						$removed['users']++;
+					}
+				} elseif ( function_exists( 'wpmu_delete_user' ) && wpmu_delete_user( $uid ) ) {
+					$removed['users']++;
+				} elseif ( function_exists( 'remove_user_from_blog' ) && function_exists( 'get_current_blog_id' ) && true === remove_user_from_blog( $uid, get_current_blog_id() ) ) {
+					$removed['users']++;
+				}
+			} elseif ( function_exists( 'wp_delete_user' ) ) {
+				$safe_reassign = ( $reassign_id > 0 && $reassign_id !== $uid ) ? $reassign_id : null;
+				if ( wp_delete_user( $uid, $safe_reassign ) ) {
+					$removed['users']++;
+				}
 			}
 		}
 

@@ -137,6 +137,7 @@ body.toplevel_page_site-mover .notice,
 	border-radius: 4px;
 	direction: ltr;
 	unicode-bidi: embed;
+	overflow-wrap: anywhere;
 }
 
 /* Executive Studio Topbar (Archetype C — Daylight Precision) */
@@ -439,19 +440,36 @@ body.toplevel_page_site-mover .notice,
 
 /* Native Form Controls */
 .sm-wrap input[type="file"],
+.wp-core-ui .sm-wrap select,
 .sm-wrap select,
 .sm-meta-search {
 	width: 100%;
+	max-width: none;
 	padding: 10px 14px;
 	border: 1px solid var(--border-strong);
 	border-radius: var(--radius-field);
-	background: var(--bg-surface);
+	background-color: var(--bg-surface);
 	color: var(--text-primary);
 	font-family: 'Vazirmatn', sans-serif;
 	font-size: 13.5px;
+	line-height: 1.5;
 	transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
+.wp-core-ui .sm-wrap select,
+.sm-wrap select {
+	appearance: none;
+	-webkit-appearance: none;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23475569' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+	background-repeat: no-repeat;
+	background-position: left 12px center;
+	background-size: 14px 14px;
+	padding-left: 34px;
+	padding-right: 14px;
+	min-height: 40px;
+}
+
+.wp-core-ui .sm-wrap select:focus,
 .sm-wrap select:focus,
 .sm-meta-search:focus {
 	outline: none;
@@ -762,6 +780,11 @@ body.toplevel_page_site-mover .notice,
 @media (prefers-reduced-motion: reduce) {
 	.sm-wrap * {
 		transition: none !important;
+		animation: none !important;
+	}
+	.sm-wrap *::before,
+	.sm-wrap *::after {
+		animation: none !important;
 	}
 }
 
@@ -949,7 +972,7 @@ body.toplevel_page_site-mover .notice,
 	display: flex;
 	flex-direction: column;
 	gap: 8px;
-	max-width: 420px;
+	max-width: min(420px, calc(100vw - 32px));
 	pointer-events: none;
 }
 .sm-toast {

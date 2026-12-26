@@ -111,11 +111,15 @@ class SM_Scheduler {
 		add_action( self::HOOK_BACKUP, array( __CLASS__, 'run_scheduled_export' ) );
 		add_action( self::HOOK_RETRY_SYNC, array( __CLASS__, 'run_scheduled_sync_retry' ) );
 
-		$cfg = self::get_schedule_settings();
-		if ( ! empty( $cfg['auto_retry_sync'] ) && function_exists( 'wp_next_scheduled' ) && function_exists( 'wp_schedule_event' ) ) {
-			if ( ! wp_next_scheduled( self::HOOK_RETRY_SYNC ) ) {
-				wp_schedule_event( time() + 600, 'sm_every_15min', self::HOOK_RETRY_SYNC );
-			}
+		if ( function_exists( 'add_action' ) ) {
+			add_action( 'init', function () {
+				$cfg = self::get_schedule_settings();
+				if ( ! empty( $cfg['auto_retry_sync'] ) && function_exists( 'wp_next_scheduled' ) && function_exists( 'wp_schedule_event' ) ) {
+					if ( ! wp_next_scheduled( self::HOOK_RETRY_SYNC ) ) {
+						wp_schedule_event( time() + 600, 'sm_every_15min', self::HOOK_RETRY_SYNC );
+					}
+				}
+			}, 20 );
 		}
 	}
 
@@ -140,14 +144,27 @@ class SM_Scheduler {
 			return;
 		}
 		$cfg = is_array( $cfg ) ? $cfg : self::get_schedule_settings();
-		wp_clear_scheduled_hook( self::HOOK_BACKUP );
 		if ( ! empty( $cfg['enabled'] ) ) {
-			$rec = in_array( $cfg['recurrence'], array( 'daily', 'weekly', 'twicedaily' ), true ) ? $cfg['recurrence'] : 'daily';
-			wp_schedule_event( time() + 300, $rec, self::HOOK_BACKUP );
+			$rec          = in_array( $cfg['recurrence'], array( 'daily', 'weekly', 'twicedaily' ), true ) ? $cfg['recurrence'] : 'daily';
+			$cur_schedule = function_exists( 'wp_get_schedule' ) ? wp_get_schedule( self::HOOK_BACKUP ) : false;
+			$has_next     = function_exists( 'wp_next_scheduled' ) ? (bool) wp_next_scheduled( self::HOOK_BACKUP ) : false;
+			if ( ! $has_next || $cur_schedule !== $rec ) {
+				wp_clear_scheduled_hook( self::HOOK_BACKUP );
+				wp_schedule_event( time() + 300, $rec, self::HOOK_BACKUP );
+			}
+		} else {
+			wp_clear_scheduled_hook( self::HOOK_BACKUP );
 		}
-		wp_clear_scheduled_hook( self::HOOK_RETRY_SYNC );
+
 		if ( ! empty( $cfg['auto_retry_sync'] ) ) {
-			wp_schedule_event( time() + 600, 'sm_every_15min', self::HOOK_RETRY_SYNC );
+			$cur_retry = function_exists( 'wp_get_schedule' ) ? wp_get_schedule( self::HOOK_RETRY_SYNC ) : false;
+			$has_retry = function_exists( 'wp_next_scheduled' ) ? (bool) wp_next_scheduled( self::HOOK_RETRY_SYNC ) : false;
+			if ( ! $has_retry || 'sm_every_15min' !== $cur_retry ) {
+				wp_clear_scheduled_hook( self::HOOK_RETRY_SYNC );
+				wp_schedule_event( time() + 600, 'sm_every_15min', self::HOOK_RETRY_SYNC );
+			}
+		} else {
+			wp_clear_scheduled_hook( self::HOOK_RETRY_SYNC );
 		}
 	}
 
@@ -158,64 +175,149 @@ class SM_Scheduler {
 		}
 	}
 
+	private static function acquire_sched_lock() {
+		$lock_key = 'sm_sched_export_lock';
+		$now      = time();
+		$token    = $now . ':' . SM_Crypto::secure_random_hex( 12 );
+		if ( function_exists( 'add_option' ) && add_option( $lock_key, $token, '', false ) ) {
+			return $token;
+		}
+		if ( ! function_exists( 'get_option' ) ) {
+			return $token;
+		}
+		$raw         = (string) get_option( $lock_key, '' );
+		$existing_ts = (int) strtok( $raw, ':' );
+		if ( $existing_ts > 0 && ( $now - $existing_ts ) <= 3600 ) {
+			return false;
+		}
+		global $wpdb;
+		if ( isset( $wpdb ) && is_object( $wpdb ) && ! empty( $wpdb->options ) && method_exists( $wpdb, 'query' ) && method_exists( $wpdb, 'prepare' ) ) {
+			$deleted = $wpdb->query( $wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+				$lock_key,
+				$raw
+			) );
+			if ( ! $deleted ) {
+				return false;
+			}
+			if ( function_exists( 'wp_cache_delete' ) ) {
+				wp_cache_delete( $lock_key, 'options' );
+				wp_cache_delete( 'notoptions', 'options' );
+			}
+			return ( function_exists( 'add_option' ) && add_option( $lock_key, $token, '', false ) ) ? $token : false;
+		}
+		if ( function_exists( 'delete_option' ) ) {
+			delete_option( $lock_key );
+		}
+		return ( function_exists( 'add_option' ) && add_option( $lock_key, $token, '', false ) ) ? $token : false;
+	}
+
+	private static function release_sched_lock( $token ) {
+		if ( ! is_string( $token ) || '' === $token ) {
+			return;
+		}
+		$lock_key = 'sm_sched_export_lock';
+		global $wpdb;
+		if ( isset( $wpdb ) && is_object( $wpdb ) && ! empty( $wpdb->options ) && method_exists( $wpdb, 'query' ) && method_exists( $wpdb, 'prepare' ) ) {
+			$wpdb->query( $wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+				$lock_key,
+				$token
+			) );
+			if ( function_exists( 'wp_cache_delete' ) ) {
+				wp_cache_delete( $lock_key, 'options' );
+				wp_cache_delete( 'notoptions', 'options' );
+			}
+			return;
+		}
+		if ( function_exists( 'get_option' ) && function_exists( 'delete_option' ) && (string) get_option( $lock_key, '' ) === $token ) {
+			delete_option( $lock_key );
+		}
+	}
+
 	/**
 	 * Execute a scheduled clean export and enforce retention pruning.
 	 */
 	public static function run_scheduled_export() {
-		$cfg     = self::get_schedule_settings();
-		$options = array(
-			'export_label'          => 'scheduled',
-			'export_published_only' => ! empty( $cfg['published_only'] ),
-			'export_empty_terms'    => true,
-			'is_scheduled'          => true,
-		);
-		if ( ! empty( $cfg['profile_slug'] ) ) {
-			$prof = SM_Profiles::get( $cfg['profile_slug'] );
-			if ( $prof && ! empty( $prof['config'] ) ) {
-				$options = array_merge( $options, $prof['config'] );
-				$options['export_label'] = ! empty( $prof['config']['export_label'] ) ? ( 'sched-' . $prof['config']['export_label'] ) : 'scheduled';
+		$lock_token = self::acquire_sched_lock();
+		if ( false === $lock_token ) {
+			return array( 'success' => false, 'error' => 'یک بکاپ زمان‌بندی‌شده دیگر در حال اجرا است.' );
+		}
+
+		try {
+			$cfg     = self::get_schedule_settings();
+			$options = array(
+				'export_label'          => 'scheduled',
+				'export_published_only' => ! empty( $cfg['published_only'] ),
+				'export_empty_terms'    => true,
+				'is_scheduled'          => true,
+			);
+			if ( ! empty( $cfg['profile_slug'] ) ) {
+				$prof = SM_Profiles::get( $cfg['profile_slug'] );
+				if ( $prof && ! empty( $prof['config'] ) ) {
+					$options = array_merge( $options, $prof['config'] );
+					$options['export_label'] = ! empty( $prof['config']['export_label'] ) ? ( 'sched-' . $prof['config']['export_label'] ) : 'scheduled';
+				}
 			}
+
+			$start = microtime( true );
+			try {
+				$exporter = new SM_Exporter();
+				$res      = $exporter->build_export_zip( $options );
+			} catch ( Throwable $e ) {
+				$res = array( 'success' => false, 'error' => $e->getMessage() );
+			}
+			$dur = round( microtime( true ) - $start, 2 );
+
+			if ( empty( $res['success'] ) && ! empty( $res['job_id'] ) && function_exists( 'wp_upload_dir' ) ) {
+				$up = wp_upload_dir();
+				if ( ! empty( $up['basedir'] ) ) {
+					$fail_dir = rtrim( SM_Security::normalize_path( $up['basedir'] ), '/' ) . '/site-mover-tmp/' . sanitize_key( (string) $res['job_id'] );
+					$f_zips   = is_dir( $fail_dir ) ? glob( $fail_dir . '/*.zip' ) : array();
+					if ( is_dir( $fail_dir ) && ( ! is_array( $f_zips ) || empty( $f_zips ) ) ) {
+						SM_Security::cleanup_directory( $fail_dir );
+					}
+				}
+			}
+
+			$latest                    = self::get_schedule_settings();
+			$latest['last_run_at']     = gmdate( 'Y-m-d H:i:s' ) . ' UTC';
+			$latest['last_run_status'] = ! empty( $res['success'] ) ? 'success' : 'error';
+			$latest['last_run_file']   = ! empty( $res['zip_filename'] ) ? (string) $res['zip_filename'] : '';
+			if ( function_exists( 'update_option' ) ) {
+				update_option( self::OPTION_SCHEDULE, $latest, false );
+			}
+
+			self::prune_scheduled_archives( (int) $latest['retention_count'] );
+
+			SM_Rollback::record_history( array(
+				'type'         => 'scheduled_export',
+				'status'       => ! empty( $res['success'] ) ? 'success' : 'error',
+				'duration_sec' => $dur,
+				'source_site'  => function_exists( 'site_url' ) ? (string) site_url() : '',
+				'summary'      => ! empty( $res['success'] )
+					? sprintf( 'بکاپ زمان‌بندی‌شده ساخته شد: %s', isset( $res['zip_filename'] ) ? $res['zip_filename'] : '' )
+					: ( isset( $res['error'] ) ? (string) $res['error'] : 'خطا در بکاپ زمان‌بندی‌شده' ),
+				'counts'       => isset( $res['manifest']['counts'] ) ? $res['manifest']['counts'] : array(),
+			) );
+
+			self::send_notification(
+				'export',
+				! empty( $res['success'] ) ? 'بکاپ زمان‌بندی‌شده Site Mover تکمیل شد' : 'خطا در بکاپ زمان‌بندی‌شده Site Mover',
+				! empty( $res['success'] )
+					? sprintf( 'بسته %s با موفقیت در %s ثانیه ایجاد شد.', isset( $res['zip_filename'] ) ? $res['zip_filename'] : '', $dur )
+					: ( isset( $res['error'] ) ? (string) $res['error'] : 'خطای نامشخص' ),
+				array( 'duration_sec' => $dur, 'file' => $latest['last_run_file'], 'success' => ! empty( $res['success'] ) )
+			);
+
+			return $res;
+		} finally {
+			self::release_sched_lock( $lock_token );
 		}
-
-		$start    = microtime( true );
-		$exporter = new SM_Exporter();
-		$res      = $exporter->build_export_zip( $options );
-		$dur      = round( microtime( true ) - $start, 2 );
-
-		$cfg['last_run_at']     = gmdate( 'Y-m-d H:i:s' ) . ' UTC';
-		$cfg['last_run_status'] = ! empty( $res['success'] ) ? 'success' : 'error';
-		$cfg['last_run_file']   = ! empty( $res['zip_filename'] ) ? (string) $res['zip_filename'] : '';
-		if ( function_exists( 'update_option' ) ) {
-			update_option( self::OPTION_SCHEDULE, $cfg, false );
-		}
-
-		self::prune_scheduled_archives( (int) $cfg['retention_count'] );
-
-		SM_Rollback::record_history( array(
-			'type'         => 'scheduled_export',
-			'status'       => ! empty( $res['success'] ) ? 'success' : 'error',
-			'duration_sec' => $dur,
-			'source_site'  => function_exists( 'site_url' ) ? (string) site_url() : '',
-			'summary'      => ! empty( $res['success'] )
-				? sprintf( 'بکاپ زمان‌بندی‌شده ساخته شد: %s', isset( $res['zip_filename'] ) ? $res['zip_filename'] : '' )
-				: ( isset( $res['error'] ) ? (string) $res['error'] : 'خطا در بکاپ زمان‌بندی‌شده' ),
-			'counts'       => isset( $res['manifest']['counts'] ) ? $res['manifest']['counts'] : array(),
-		) );
-
-		self::send_notification(
-			'export',
-			! empty( $res['success'] ) ? 'بکاپ زمان‌بندی‌شده Site Mover تکمیل شد' : 'خطا در بکاپ زمان‌بندی‌شده Site Mover',
-			! empty( $res['success'] )
-				? sprintf( 'بسته %s با موفقیت در %s ثانیه ایجاد شد.', isset( $res['zip_filename'] ) ? $res['zip_filename'] : '', $dur )
-				: ( isset( $res['error'] ) ? (string) $res['error'] : 'خطای نامشخص' ),
-			array( 'duration_sec' => $dur, 'file' => $cfg['last_run_file'], 'success' => ! empty( $res['success'] ) )
-		);
-
-		return $res;
 	}
 
 	/**
-	 * Keep only the newest $keep scheduled export directories under tmp/.
+	 * Keep only the newest $keep scheduled export directories containing ZIP files under tmp/.
 	 */
 	public static function prune_scheduled_archives( $keep = 5 ) {
 		$keep   = max( 1, (int) $keep );
@@ -227,11 +329,21 @@ class SM_Scheduler {
 		if ( ! is_dir( $root ) ) {
 			return 0;
 		}
+		$dirs = glob( $root . '/export_*', GLOB_ONLYDIR );
+		if ( ! is_array( $dirs ) ) {
+			return 0;
+		}
 		$sched_dirs = array();
-		foreach ( (array) glob( $root . '/export_*', GLOB_ONLYDIR ) as $dir ) {
-			$zips = (array) glob( $dir . '/*sched*.zip' );
-			if ( ! empty( $zips ) ) {
+		$now        = time();
+		foreach ( $dirs as $dir ) {
+			$has_marker = file_exists( $dir . '/.sm-scheduled' );
+			$any_zips   = glob( $dir . '/*.zip' );
+			$has_zip    = is_array( $any_zips ) && ! empty( $any_zips );
+			$sched_zips = glob( $dir . '/site-mover-export-sched*.zip' );
+			if ( ( $has_marker && $has_zip ) || ( is_array( $sched_zips ) && ! empty( $sched_zips ) ) ) {
 				$sched_dirs[] = array( 'dir' => $dir, 'mtime' => (int) @filemtime( $dir ) );
+			} elseif ( $has_marker && ! $has_zip && ( $now - (int) @filemtime( $dir ) ) > 3600 ) {
+				SM_Security::cleanup_directory( $dir );
 			}
 		}
 		if ( count( $sched_dirs ) <= $keep ) {
@@ -277,10 +389,30 @@ class SM_Scheduler {
 	}
 
 	/**
+	 * Recursively redact secret/credential values from webhook context payloads.
+	 */
+	private static function redact_sensitive_context( $data ) {
+		if ( ! is_array( $data ) ) {
+			return $data;
+		}
+		$out = array();
+		foreach ( $data as $k => $v ) {
+			if ( is_string( $k ) && preg_match( '/(?:secret|passphrase|password|token|authorization|signature|api_key|private_key)/i', $k ) ) {
+				$out[ $k ] = '[REDACTED]';
+			} elseif ( is_array( $v ) ) {
+				$out[ $k ] = self::redact_sensitive_context( $v );
+			} else {
+				$out[ $k ] = $v;
+			}
+		}
+		return $out;
+	}
+
+	/**
 	 * Dispatch admin Email and/or SSRF-checked JSON Webhook notifications.
 	 */
-	public static function send_notification( $event, $title, $message, $context = array(), $force = false ) {
-		$cfg = self::get_notification_settings();
+	public static function send_notification( $event, $title, $message, $context = array(), $force = false, $override_cfg = null ) {
+		$cfg = is_array( $override_cfg ) ? array_merge( self::get_notification_defaults(), $override_cfg ) : self::get_notification_settings();
 		if ( ! $force ) {
 			if ( 'export' === $event && empty( $cfg['on_export'] ) ) {
 				return array( 'sent' => false );
@@ -300,32 +432,42 @@ class SM_Scheduler {
 			if ( is_email( $to ) ) {
 				$body = $title . "\n\n" . $message . "\n\nSite: " . ( function_exists( 'site_url' ) ? site_url() : '' ) . "\nTime: " . gmdate( 'Y-m-d H:i:s' ) . ' UTC';
 				$results['email'] = (bool) wp_mail( $to, '[Site Mover] ' . $title, $body );
+				if ( ! $results['email'] ) {
+					$results['errors'][] = 'ارسال ایمیل با wp_mail() ناموفق بود.';
+				}
 			}
 		}
 
 		if ( ! empty( $cfg['webhook_enabled'] ) && ! empty( $cfg['webhook_url'] ) ) {
-			$wh_url = (string) $cfg['webhook_url'];
+			$wh_url      = trim( (string) $cfg['webhook_url'] );
 			$allow_local = ! empty( $cfg['allow_local_webhook'] );
-			if ( ! $allow_local && ! SM_Security::is_safe_remote_url( $wh_url ) ) {
+			$wh_parts    = @parse_url( $wh_url );
+			$wh_scheme   = isset( $wh_parts['scheme'] ) ? strtolower( (string) $wh_parts['scheme'] ) : '';
+			if ( ! in_array( $wh_scheme, array( 'http', 'https' ), true ) ) {
+				$results['errors'][] = 'پروتکل آدرس وب‌هوک نامعتبر است (فقط http/https مجاز است).';
+			} elseif ( SM_Security::is_cloud_metadata_url( $wh_url ) ) {
+				$results['errors'][] = 'آدرس وب‌هوک متادیتای ابری توسط محافظت SSRF مسدود شد.';
+			} elseif ( ! $allow_local && ! SM_Security::is_safe_remote_url( $wh_url ) ) {
 				$results['errors'][] = 'آدرس وب‌هوک توسط محافظت SSRF مسدود شد.';
 			} else {
 				$http_fn = ( ! $allow_local && function_exists( 'wp_safe_remote_post' ) ) ? 'wp_safe_remote_post' : 'wp_remote_post';
 				if ( function_exists( $http_fn ) ) {
 					$payload = array(
 						'plugin'    => 'site-mover',
-						'version'   => defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.0',
+						'version'   => defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1',
 						'event'     => (string) $event,
 						'site'      => function_exists( 'site_url' ) ? (string) site_url() : '',
 						'title'     => (string) $title,
 						'text'      => $title . ' — ' . $message, // Slack / Mattermost compatible field
 						'message'   => (string) $message,
 						'timestamp' => gmdate( 'c' ),
-						'context'   => (array) $context,
+						'context'   => self::redact_sensitive_context( (array) $context ),
 					);
 					$resp = $http_fn( $wh_url, array(
-						'timeout' => 10,
-						'headers' => array( 'Content-Type' => 'application/json; charset=utf-8' ),
-						'body'    => SM_Security::safe_json_encode( $payload ),
+						'timeout'     => 10,
+						'redirection' => 0,
+						'headers'     => array( 'Content-Type' => 'application/json; charset=utf-8' ),
+						'body'        => SM_Security::safe_json_encode( $payload ),
 					) );
 					if ( is_wp_error( $resp ) ) {
 						$results['errors'][] = $resp->get_error_message();

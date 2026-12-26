@@ -237,8 +237,9 @@ class SM_Feature_Registry {
 	 * @return array<string,bool>
 	 */
 	public static function normalize_selection( $submitted, $scope = 'export' ) {
-		$all = self::get_features();
-		$out = array();
+		$scope = in_array( $scope, array( 'export', 'import' ), true ) ? $scope : 'export';
+		$all   = self::get_features();
+		$out   = array();
 
 		// If caller passed null (e.g. CLI or programmatic default), use default values.
 		if ( null === $submitted ) {
@@ -250,15 +251,16 @@ class SM_Feature_Registry {
 			return $out;
 		}
 
-		$is_list = array_values( (array) $submitted ) === (array) $submitted;
+		$arr     = (array) $submitted;
+		$is_list = empty( array_filter( array_keys( $arr ), 'is_string' ) );
 		foreach ( $all as $key => $meta ) {
 			if ( empty( $meta[ $scope ] ) ) {
 				continue;
 			}
 			if ( $is_list ) {
-				$out[ $key ] = in_array( $key, (array) $submitted, true );
+				$out[ $key ] = in_array( $key, $arr, true );
 			} else {
-				$out[ $key ] = ! empty( $submitted[ $key ] );
+				$out[ $key ] = ! empty( $arr[ $key ] );
 			}
 		}
 

@@ -5,6 +5,7 @@
 	const tabButtons = document.querySelectorAll('.sm-tab-btn');
 	const tabPanels = document.querySelectorAll('.sm-tab-panel');
 	let metaScannedOnce = false;
+	let pendingProfileMetaConfig = null;
 
 	function activateTab(tabId) {
 		tabButtons.forEach(function (btn) {
@@ -75,8 +76,10 @@
 		const a = document.createElement('a');
 		a.href = url;
 		a.download = filename;
+		document.body.appendChild(a);
 		a.click();
-		URL.revokeObjectURL(url);
+		document.body.removeChild(a);
+		setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
 	}
 
 	window.addEventListener('beforeunload', function (e) {
@@ -86,12 +89,41 @@
 		}
 	});
 
-	function setLog(obj) {
+	function redactSensitiveData(val, depth) {
+		if ((depth || 0) > 12 || val === null || typeof val !== 'object') return val;
+		if (Array.isArray(val)) {
+			return val.map(function (item) { return redactSensitiveData(item, (depth || 0) + 1); });
+		}
+		const out = {};
+		Object.keys(val).forEach(function (k) {
+			if (k === 'shared_secret' || k === 'encryption_passphrase' || k === 'import_passphrase') {
+				out[k] = val[k] ? '[REDACTED]' : '';
+			} else {
+				out[k] = redactSensitiveData(val[k], (depth || 0) + 1);
+			}
+		});
+		return out;
+	}
+
+	function looksLikeAuditPayload(obj) {
+		if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+		if ('shared_secret' in obj || (obj.settings && typeof obj.settings === 'object' && ('shared_secret' in obj.settings || 'has_secret' in obj.settings))) {
+			return false;
+		}
+		return !!(obj.manifest || obj.stats || obj.checklist || typeof obj.integrity_score === 'number' || obj.counts || obj.rolled_back || obj.deleted);
+	}
+
+	function setLog(obj, isAuditReport) {
 		if (!logBox) return;
 		if (typeof obj === 'object' && obj !== null) {
-			lastReportJson = obj;
+			const safeObj = redactSensitiveData(obj, 0);
+			if (isAuditReport === true || (isAuditReport !== false && looksLikeAuditPayload(safeObj))) {
+				lastReportJson = safeObj;
+			}
+			logBox.textContent = JSON.stringify(safeObj, null, 2);
+			return;
 		}
-		logBox.textContent = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);
+		logBox.textContent = typeof obj === 'string' ? obj : String(obj);
 	}
 
 	function setProgress(pct) {
@@ -158,7 +190,7 @@
 	async function withButtonBusy(btn, busyText, fn) {
 		if (!btn) return fn();
 		if (btn.disabled) return;
-		const origHtml = btn.innerHTML;
+		const origNodes = Array.from(btn.childNodes);
 		btn.disabled = true;
 		btn.classList.add('is-loading');
 		btn.textContent = busyText;
@@ -167,7 +199,10 @@
 		} finally {
 			btn.disabled = false;
 			btn.classList.remove('is-loading');
-			btn.innerHTML = origHtml;
+			btn.textContent = '';
+			origNodes.forEach(function (node) {
+				btn.appendChild(node);
+			});
 		}
 	}
 
@@ -218,6 +253,17 @@
 		[exportBtn, inspectBtn, importBtn, rescanMetaBtn, cln, sdb, sad, document.getElementById('sm-wiz-prev'), document.getElementById('sm-wiz-next')].forEach(function (b) {
 			if (b) b.disabled = !!busy;
 		});
+		document.querySelectorAll('.sm-wiz-step, .sm-diff-accordion button').forEach(function (b) {
+			if (busy) {
+				if (!b.disabled) {
+					b.setAttribute('data-sm-busy-disabled', '1');
+					b.disabled = true;
+				}
+			} else if (b.getAttribute('data-sm-busy-disabled') === '1') {
+				b.removeAttribute('data-sm-busy-disabled');
+				b.disabled = false;
+			}
+		});
 		if (cnl) cnl.style.display = busy ? 'inline-block' : 'none';
 	}
 
@@ -230,15 +276,19 @@
 	if (zipFileInput) {
 		zipFileInput.addEventListener('change', function () {
 			if (zipFileInput.value && inboxSelect) inboxSelect.value = '';
+			pendingExportBridge = null;
 			resetInspection();
 		});
 	}
 	if (inboxSelect) {
 		inboxSelect.addEventListener('change', function () {
 			if (inboxSelect.value && zipFileInput) zipFileInput.value = '';
+			pendingExportBridge = null;
 			resetInspection();
 		});
 	}
+
+	let pendingExportBridge = null;
 
 	async function postAjax(fd, maxRetries, isJob) {
 		const retries = typeof maxRetries === 'number' ? maxRetries : 2;
@@ -261,11 +311,13 @@
 				try {
 					return JSON.parse(text);
 				} catch (e) {
-					throw new Error('پاسخ غیرمعتبر از سرور (HTTP ' + res.status + '): ' + text.slice(0, 300));
+					const pErr = new Error('پاسخ غیرمعتبر از سرور (HTTP ' + res.status + '): ' + text.slice(0, 300));
+					pErr.noRetry = true;
+					throw pErr;
 				}
 			} catch (err) {
 				lastErr = err;
-				if ((trackJob && cancelRequested) || (err && err.name === 'AbortError')) {
+				if ((trackJob && cancelRequested) || (err && (err.name === 'AbortError' || err.noRetry))) {
 					throw err;
 				}
 				if (attempt < retries) {
@@ -294,12 +346,12 @@
 
 	function isSeoKey(key) {
 		const k = key.toLowerCase();
-		return k.indexOf('_yoast_wpseo_') === 0 || k.indexOf('rank_math_') === 0;
+		return k.indexOf('_yoast_wpseo_') === 0 || k.indexOf('rank_math_') === 0 || k.indexOf('_aioseo_') === 0 || k.indexOf('_seopress_') === 0;
 	}
 
 	function isGatewayOrTrackingKey(key) {
 		const k = key.toLowerCase();
-		return /(_transaction_id|authority|refid|_ref_id|salereferenceid|rrn|traceno|tracking|barcode|zarinpal|mellat|saman|pasargad|parsian|zibal|idpay|payping|nextpay|snapppay|digipay|tara|_pws_|persian_woocommerce_shipping)/.test(k);
+		return /(_transaction_id|authority|refid|_ref_id|salereferenceid|rrn|traceno|tracking|barcode|zarinpal|mellat|saman|pasargad|parsian|zibal|idpay|payping|nextpay|snapppay|digipay|tara|_stripe_|_paypal_|_sep_|^sep_|behpardakht_|sadad_|novin_|payir_|vandar_|sizpay_|asanpardakht_|_woo_wallet_|_wc_shipment_tracking_|_persian_post_barcode|_tapin_barcode|_podro_tracking_code|_pws_|persian_woocommerce_shipping)/.test(k);
 	}
 
 	function updateSectionSelectedBadge(detailsEl) {
@@ -401,7 +453,6 @@
 			metaScannerPanel.style.display = on ? 'block' : 'none';
 			if (on) {
 				if (!metaScannedOnce) {
-					metaScannedOnce = true;
 					scanMetaKeys();
 				} else {
 					syncMetaAccordionsWithFeatures();
@@ -533,6 +584,37 @@
 
 		// Immediately apply current export feature selection!
 		syncMetaAccordionsWithFeatures();
+		if (pendingProfileMetaConfig) {
+			applyCustomMetaSelections(pendingProfileMetaConfig);
+			pendingProfileMetaConfig = null;
+		}
+	}
+
+	function applyCustomMetaSelections(cfg) {
+		if (!cfg || !metaAccordions) return;
+		const singleMaps = {
+			custom_user_meta: 'input[name="custom_user_meta[]"]',
+			custom_product_meta: 'input[name="custom_product_meta[]"]',
+			custom_post_meta: 'input[name="custom_post_meta[]"]',
+			custom_order_meta: 'input[name="custom_order_meta[]"]',
+			custom_term_meta: 'input[name="custom_term_meta[]"]'
+		};
+		Object.keys(singleMaps).forEach(function (cfgKey) {
+			const list = Array.isArray(cfg[cfgKey]) ? cfg[cfgKey] : [];
+			metaAccordions.querySelectorAll(singleMaps[cfgKey]).forEach(function (cb) {
+				cb.checked = list.indexOf(cb.value) !== -1;
+			});
+		});
+		const cptMap = (cfg.custom_cpt_meta && typeof cfg.custom_cpt_meta === 'object') ? cfg.custom_cpt_meta : {};
+		metaAccordions.querySelectorAll('input[name^="custom_cpt_meta["]').forEach(function (cb) {
+			const m = cb.name.match(/^custom_cpt_meta\[([^\]]+)\]\[\]$/);
+			const slug = m ? m[1] : '';
+			const list = (slug && Array.isArray(cptMap[slug])) ? cptMap[slug] : [];
+			cb.checked = list.indexOf(cb.value) !== -1;
+		});
+		metaAccordions.querySelectorAll('.sm-accordion').forEach(function (acc) {
+			updateSectionSelectedBadge(acc);
+		});
 	}
 
 	async function scanMetaKeys() {
@@ -544,6 +626,7 @@
 			fd.append('nonce', SM_Ajax.nonce);
 			const data = await postAjax(fd);
 			if (data && data.success && data.data && data.data.sections) {
+				metaScannedOnce = true;
 				renderMetaAccordions(data.data.sections);
 			} else {
 				metaAccordions.innerHTML = '<p style="margin:0;font-size:12.5px;color:#dc2626;">اسکن متادیتا با خطا مواجه شد.</p>';
@@ -584,7 +667,8 @@
 	}
 
 	const initialHash = (window.location.hash || '').replace('#', '');
-	if (initialHash && document.getElementById(initialHash)) {
+	const initialHashEl = initialHash ? document.getElementById(initialHash) : null;
+	if (initialHashEl && initialHashEl.classList && initialHashEl.classList.contains('sm-tab-panel')) {
 		activateTab(initialHash);
 	}
 
@@ -598,7 +682,13 @@
 				cb.checked = checked;
 			});
 			if (targetSel === '#sm-export-features' || targetSel === '#sm-export-cpts-list') {
+				if (targetSel === '#sm-export-features') {
+					document.querySelectorAll('.sm-preset-btn').forEach(function (b) { b.classList.remove('is-active'); });
+					syncWizardStep2Notes();
+				}
 				syncMetaAccordionsWithFeatures();
+			} else if (targetSel === '#sm-import-features' && importFeaturesBox) {
+				importFeaturesBox.dispatchEvent(new Event('change'));
 			}
 		});
 	});
@@ -607,6 +697,9 @@
 	if (exportForm) {
 		exportForm.addEventListener('submit', async function (e) {
 			e.preventDefault();
+			if (typeof validateWizardStep === 'function' && !validateWizardStep(4)) {
+				return;
+			}
 			if (!exportForm.querySelector('input[name="export_features[]"]:checked')) {
 				showBanner('error', 'لطفاً حداقل یک بخش را برای استخراج انتخاب کنید.');
 				return;
@@ -630,7 +723,7 @@
 						setProgress(0);
 						const errMsg = extractErrorMessage(data, 'خطای نامشخص در استخراج.');
 						showBanner('error', errMsg);
-						setLog(data || errMsg);
+						setLog(data || errMsg, false);
 						return;
 					}
 					const payload = data.data || {};
@@ -638,7 +731,7 @@
 					setProgress(payload.progress || 50);
 
 					if (payload.done) {
-						setLog(payload);
+						setLog(payload, true);
 						const c = (payload.manifest && payload.manifest.counts) ? payload.manifest.counts : {};
 						const secFlags = (payload.encrypted ? ' [رمزنگاری AES-256]' : '') + (payload.anonymized ? ' [ناشناس‌سازی PII]' : '');
 						showBanner('success', 'استخراج با موفقیت انجام شد' + secFlags + ': ' + (c.users || 0) + ' کاربر، ' + (c.products || 0) + ' محصول، ' + (c.posts || 0) + ' نوشته، ' + (c.pages || 0) + ' برگه، ' + (c.custom_posts || 0) + ' پست‌تایپ سفارشی (' + (c.cpt_taxonomies || 0) + ' ترم)، ' + (c.orders || 0) + ' سفارش، ' + (c.nav_menus || 0) + ' فهرست و ' + (c.media || 0) + ' رسانه اصلی.');
@@ -659,7 +752,9 @@
 				}
 			} catch (err) {
 				setProgress(0);
-				setLog('خطا در استخراج: ' + err.message);
+				const eMsg = 'خطا در استخراج: ' + (err && err.message ? err.message : 'خطای نامشخص');
+				showBanner('error', eMsg);
+				setLog(eMsg, false);
 			} finally {
 				setBusy(false);
 			}
@@ -672,6 +767,10 @@
 
 	async function runZipInspection(extraFields) {
 		if (!importForm) return;
+		if (extraFields && extraFields.export_job && extraFields.export_file) {
+			pendingExportBridge = { export_job: String(extraFields.export_job), export_file: String(extraFields.export_file) };
+		}
+		const bridgeFields = (extraFields && typeof extraFields === 'object') ? extraFields : pendingExportBridge;
 		setBusy(true);
 		setProgress(15);
 		setLog('در حال بررسی امنیتی ZIP، تطابق SHA-256 و استخراج فهرست قابلیت‌های موجود در بکاپ...');
@@ -679,9 +778,9 @@
 			const fd = new FormData(importForm);
 			fd.append('action', 'sm_inspect_zip');
 			fd.append('nonce', SM_Ajax.nonce);
-			if (extraFields && typeof extraFields === 'object') {
-				Object.keys(extraFields).forEach(function (k) {
-					fd.set(k, String(extraFields[k]));
+			if (bridgeFields && typeof bridgeFields === 'object') {
+				Object.keys(bridgeFields).forEach(function (k) {
+					fd.set(k, String(bridgeFields[k]));
 				});
 			}
 
@@ -690,17 +789,18 @@
 				setProgress(0);
 				const errMsg = extractErrorMessage(data, 'بررسی فایل بکاپ ناموفق بود.');
 				showBanner('error', errMsg);
-				setLog(data || errMsg);
+				setLog(data || errMsg, false);
 				if (data && data.data && data.data.encrypted) {
 					const impPass = document.getElementById('sm-import-passphrase');
 					if (impPass) impPass.focus();
 				}
 				return;
 			}
+			pendingExportBridge = null;
 			const info = data.data;
 			inspectedJobId = info.job_id || '';
 			setProgress(30);
-			setLog(info);
+			setLog(info, true);
 
 			if (bundleSummary) {
 				const encTag = info.encrypted ? ' [رمزگشایی AES-256 انجام شد]' : '';
@@ -766,11 +866,12 @@
 			if (step2Wrap) {
 				step2Wrap.style.display = 'block';
 			}
+			loadArchives();
 			showBanner('success', 'فایل بکاپ با موفقیت بررسی و تأیید شد. اکنون قابلیت‌های موردنظر را انتخاب کرده و گام دوم را اجرا کنید.');
 		} catch (err) {
 			setProgress(0);
 			showBanner('error', 'خطا در بررسی بکاپ: ' + (err && err.message ? err.message : 'خطای نامشخص'));
-			setLog('خطا در بررسی بکاپ: ' + (err && err.message ? err.message : ''));
+			setLog('خطا در بررسی بکاپ: ' + (err && err.message ? err.message : ''), false);
 		} finally {
 			setBusy(false);
 		}
@@ -786,7 +887,8 @@
 		importForm.addEventListener('submit', async function (e) {
 			e.preventDefault();
 			if (!inspectedJobId) {
-				setLog('لطفاً ابتدا دکمه «بررسی بکاپ و نمایش چک‌لیست درون‌ریزی» را بزنید.');
+				showBanner('error', 'لطفاً ابتدا دکمه «بررسی بکاپ و نمایش چک‌لیست درون‌ریزی» را بزنید.');
+				setLog('لطفاً ابتدا دکمه «بررسی بکاپ و نمایش چک‌لیست درون‌ریزی» را بزنید.', false);
 				return;
 			}
 			hideBanner();
@@ -797,9 +899,11 @@
 			setProgress(10);
 			try {
 				while (phase) {
-					setLog('در حال اجرای مرحله درون‌ریزی: ' + phase + ' (آفست: ' + offset + ') ...');
+					setLog('در حال اجرای مرحله درون‌ریزی: ' + phase + ' (آفست: ' + offset + ') ...', false);
 					const fd = (phase === 'extract') ? new FormData(importForm) : new FormData();
 					fd.delete('sm_zip');
+					fd.delete('import_passphrase');
+					fd.delete('encryption_passphrase');
 					fd.append('action', 'sm_import_step');
 					fd.append('nonce', SM_Ajax.nonce);
 					fd.append('phase', phase);
@@ -811,7 +915,7 @@
 						setProgress(0);
 						const errMsg = extractErrorMessage(data, 'خطا در اجرای درون‌ریزی.');
 						showBanner('error', errMsg);
-						setLog(data || errMsg);
+						setLog(data || errMsg, false);
 						return;
 					}
 					const payload = data.data || {};
@@ -819,11 +923,11 @@
 					setProgress(payload.progress || 50);
 					if (typeof payload.total === 'number' && payload.total > 0 && !payload.done) {
 						const elapsedSec = Math.max(1, Math.round((Date.now() - jobStartTs) / 1000));
-						setLog('در حال اجرای مرحله ' + phase + ': ' + (payload.processed || 0) + ' از ' + payload.total + ' رکورد (' + (payload.progress || 50) + '٪ — زمان سپری‌شده: ' + elapsedSec + ' ثانیه) ...');
+						setLog('در حال اجرای مرحله ' + phase + ': ' + (payload.processed || 0) + ' از ' + payload.total + ' رکورد (' + (payload.progress || 50) + '٪ — زمان سپری‌شده: ' + elapsedSec + ' ثانیه) ...', false);
 					}
 
 					if (payload.done) {
-						setLog(payload);
+						setLog(payload, true);
 						const st = payload.stats || {};
 						const cptSt = st.custom_posts || {};
 						if (payload.dry_run) {
@@ -864,9 +968,9 @@
 								if (importRedirectsLabel) {
 									importRedirectsLabel.textContent = lastImportRedirects.length + ' قانون ریدایرکت ۳۰۱ شناسایی شد — آماده دانلود:';
 								}
-								if (step2Wrap) step2Wrap.style.display = 'block';
 								importRedirectsBox.style.display = 'block';
 							}
+							loadArchives();
 							loadHistory();
 						}
 						return;
@@ -876,7 +980,9 @@
 				}
 			} catch (err) {
 				setProgress(0);
-				setLog('خطا در درون‌ریزی: ' + err.message);
+				const eMsg = 'خطا در درون‌ریزی: ' + (err && err.message ? err.message : 'خطای نامشخص');
+				showBanner('error', eMsg);
+				setLog(eMsg, false);
 			} finally {
 				setBusy(false);
 			}
@@ -888,7 +994,7 @@
 		auditDownloadBtn.addEventListener('click', function () {
 			if (!lastReportJson) {
 				showToast('warn', 'هنوز گزارشی برای دانلود ثبت نشده است.');
-				setLog('هنوز گزارشی برای دانلود ثبت نشده است.');
+				setLog('هنوز گزارشی برای دانلود ثبت نشده است.', false);
 				return;
 			}
 			const blob = new Blob([JSON.stringify(lastReportJson, null, 2)], { type: 'application/json' });
@@ -896,8 +1002,10 @@
 			const a = document.createElement('a');
 			a.href = url;
 			a.download = 'site-mover-audit-' + Date.now() + '.json';
+			document.body.appendChild(a);
 			a.click();
-			URL.revokeObjectURL(url);
+			document.body.removeChild(a);
+			setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
 			showToast('success', 'فایل گزارش ممیزی (JSON) دانلود شد.');
 		});
 	}
@@ -916,13 +1024,18 @@
 					fd.append('action', 'sm_cleanup_tmp');
 					fd.append('nonce', SM_Ajax.nonce);
 					const data = await postAjax(fd, 0);
-					resetInspection();
-					setLog(data);
-					if (downloadSlot) downloadSlot.innerHTML = '';
-					if (typeof loadArchives === 'function') loadArchives();
-					showBanner('success', (data && data.data && data.data.message) ? data.data.message : 'فایل‌های موقت پاک‌سازی شدند.');
+					setLog(data, false);
+					if (data && data.success) {
+						pendingExportBridge = null;
+						resetInspection();
+						if (downloadSlot) downloadSlot.innerHTML = '';
+						if (typeof loadArchives === 'function') loadArchives();
+						showBanner('success', (data.data && data.data.message) ? data.data.message : 'فایل‌های موقت پاک‌سازی شدند.');
+					} else {
+						showBanner('error', extractErrorMessage(data, 'پاک‌سازی فایل‌های موقت ناموفق بود.'));
+					}
 				} catch (err) {
-					showBanner('error', 'خطا در پاک‌سازی: ' + err.message);
+					showBanner('error', 'خطا در پاک‌سازی: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -1119,7 +1232,7 @@
 						btnDel.disabled = false;
 					}
 				} catch (err) {
-					showBanner('error', 'خطا در حذف نسخه: ' + err.message);
+					showBanner('error', 'خطا در حذف نسخه: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 					btnDel.disabled = false;
 				}
 			});
@@ -1141,7 +1254,7 @@
 	}
 
 	async function loadArchives() {
-		if (!archivesContainer) return;
+		if (!archivesContainer) return false;
 		try {
 			const fd = new FormData();
 			fd.append('action', 'sm_list_archives');
@@ -1149,21 +1262,33 @@
 			const res = await postAjax(fd, 0);
 			if (res && res.success && res.data) {
 				renderArchives(res.data);
+				return true;
 			}
+			archivesContainer.innerHTML = '';
+			const errP = document.createElement('p');
+			errP.style.cssText = 'margin:0;font-size:13px;color:#b91c1c;';
+			errP.textContent = extractErrorMessage(res, 'خطا در دریافت فهرست نسخه‌ها.');
+			archivesContainer.appendChild(errP);
+			return false;
 		} catch (err) {
 			archivesContainer.innerHTML = '';
 			const errP = document.createElement('p');
 			errP.style.cssText = 'margin:0;font-size:13px;color:#b91c1c;';
 			errP.textContent = 'خطا در دریافت فهرست نسخه‌ها: ' + (err && err.message ? err.message : 'خطای نامشخص');
 			archivesContainer.appendChild(errP);
+			return false;
 		}
 	}
 
 	if (refreshArchivesBtn) {
 		refreshArchivesBtn.addEventListener('click', function () {
 			withButtonBusy(refreshArchivesBtn, 'در حال بروزرسانی...', async function () {
-				await loadArchives();
-				showToast('success', 'فهرست نسخه‌های خروجی و ورودی به‌روز شد.');
+				const ok = await loadArchives();
+				if (ok) {
+					showToast('success', 'فهرست نسخه‌های خروجی و ورودی به‌روز شد.');
+				} else {
+					showToast('error', 'بروزرسانی فهرست نسخه‌ها ناموفق بود.');
+				}
 			});
 		});
 	}
@@ -1205,6 +1330,7 @@
 	if (syncPausedCb) {
 		syncPausedCb.addEventListener('change', updateSyncModeUI);
 	}
+	updateSyncModeUI();
 
 	const saveSyncBtn = document.getElementById('sm-btn-save-sync');
 	const saveSyncFeedback = document.getElementById('sm-sync-save-feedback');
@@ -1212,6 +1338,25 @@
 	const toggleSecretBtn = document.getElementById('sm-btn-toggle-secret');
 	const copyEndpointBtn = document.getElementById('sm-btn-copy-endpoint');
 	const destEndpointCode = document.getElementById('sm-dest-endpoint-code');
+
+	function clearDiffResults() {
+		lastDiffReport = null;
+		if (diffKpiStrip) diffKpiStrip.style.display = 'none';
+		if (diffToolbar) diffToolbar.style.display = 'none';
+		if (exportDiffBtn) exportDiffBtn.style.display = 'none';
+		if (syncAllDiffBtn) syncAllDiffBtn.style.display = 'none';
+		if (diffMetaInfo) {
+			diffMetaInfo.textContent = 'محتوای سایت مبدا و مقصد را به صورت خودکار مقایسه کنید و هر بخش یا رکورد را دقیقاً با یک کلیک همگام‌سازی یا یکسان‌سازی نمایید.';
+		}
+		if (diffAccordions) {
+			diffAccordions.innerHTML = '<p style="margin:0;font-size:13px;color:#64748b;">برای بررسی دقیق تفاوت محصولات، مقالات، برگه‌ها، پست‌تایپ‌های سفارشی، تاکسونومی‌ها و دسته‌بندی‌ها، کاربران و سفارش‌ها روی «اسکن و مقایسه زنده دو سایت» کلیک کنید.</p>';
+		}
+	}
+
+	const syncRemoteUrlInput = document.getElementById('sm-sync-remote-url');
+	if (syncRemoteUrlInput) {
+		syncRemoteUrlInput.addEventListener('change', clearDiffResults);
+	}
 
 	function setSyncInlineFeedback(type, msg) {
 		if (!saveSyncFeedback) return;
@@ -1225,9 +1370,22 @@
 		if (dirty && saveSyncFeedback) saveSyncFeedback.style.display = 'none';
 	}
 
+	function isIgnoredSyncDirtyTarget(target) {
+		if (!target) return true;
+		if (target.id === 'sm-sync-target-select' || target.id === 'sm-sync-target-label') return true;
+		if (target.closest && target.closest('button')) return true;
+		return false;
+	}
+
 	if (syncForm) {
-		syncForm.addEventListener('input', function () { markSyncDirty(true); });
-		syncForm.addEventListener('change', function () { markSyncDirty(true); });
+		syncForm.addEventListener('input', function (e) {
+			if (isIgnoredSyncDirtyTarget(e.target)) return;
+			markSyncDirty(true);
+		});
+		syncForm.addEventListener('change', function (e) {
+			if (isIgnoredSyncDirtyTarget(e.target)) return;
+			markSyncDirty(true);
+		});
 	}
 
 	if (toggleSecretBtn && syncSecretInput) {
@@ -1264,10 +1422,10 @@
 						markSyncDirty(true);
 						showBanner('success', 'کلید امنیتی ۲۵۶بیتی تولید شد. روی «ذخیره تنظیمات اتصال زنده» کلیک کنید و همین کلید را در سایت دوم وارد نمایید.');
 					} else {
-						showBanner('error', 'تولید کلید ناموفق بود.');
+						showBanner('error', extractErrorMessage(res, 'تولید کلید ناموفق بود.'));
 					}
 				} catch (err) {
-					showBanner('error', 'خطا در تولید کلید: ' + err.message);
+					showBanner('error', 'خطا در تولید کلید: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -1321,22 +1479,33 @@
 				try {
 					const res = await postAjax(fd, 0);
 					if (res && res.success) {
-						if (remoteInput && res.data && res.data.settings && res.data.settings.remote_url) {
-							remoteInput.value = res.data.settings.remote_url;
+						const savedCfg = (res.data && res.data.settings) ? res.data.settings : null;
+						if (savedCfg) {
+							if (remoteInput && typeof savedCfg.remote_url === 'string') {
+								remoteInput.value = savedCfg.remote_url;
+							}
+							const allowedSrcInput = document.getElementById('sm-sync-allowed-src');
+							if (allowedSrcInput && typeof savedCfg.allowed_source_url === 'string') {
+								allowedSrcInput.value = savedCfg.allowed_source_url;
+							}
+							const tSel = document.getElementById('sm-sync-target-select');
+							if (tSel && typeof savedCfg.active_target_id === 'string') {
+								tSel.value = savedCfg.active_target_id;
+							}
 						}
 						updateSyncModeUI();
 						markSyncDirty(false);
 						const okMsg = (res.data && res.data.message) ? res.data.message : 'تنظیمات با موفقیت ذخیره شد.';
 						setSyncInlineFeedback('success', okMsg);
 						showBanner('success', okMsg);
-						setLog(res.data);
+						setLog(res.data, false);
 					} else {
 						const errMsg = (res && res.data && res.data.message) ? res.data.message : 'ذخیره تنظیمات ناموفق بود.';
 						setSyncInlineFeedback('error', errMsg);
 						showBanner('error', errMsg);
 					}
 				} catch (err) {
-					const errMsg = 'خطا در ذخیره تنظیمات: ' + err.message;
+					const errMsg = 'خطا در ذخیره تنظیمات: ' + (err && err.message ? err.message : 'خطای نامشخص');
 					setSyncInlineFeedback('error', errMsg);
 					showBanner('error', errMsg);
 				}
@@ -1353,7 +1522,7 @@
 					fd.append('action', 'sm_test_sync_connection');
 					fd.append('nonce', SM_Ajax.nonce);
 					const res = await postAjax(fd, 0);
-					setLog(res);
+					setLog(res, false);
 					if (res && res.success) {
 						const d = res.data || {};
 						const rm = d.remote || {};
@@ -1370,8 +1539,9 @@
 					}
 					loadSyncLogs();
 				} catch (err) {
-					setSyncInlineFeedback('error', 'خطا در تست اتصال: ' + err.message);
-					showBanner('error', 'خطا در تست اتصال: ' + err.message);
+					const eMsg = 'خطا در تست اتصال: ' + (err && err.message ? err.message : 'خطای نامشخص');
+					setSyncInlineFeedback('error', eMsg);
+					showBanner('error', eMsg);
 				}
 			});
 		});
@@ -1416,7 +1586,7 @@
 	}
 
 	async function loadSyncLogs() {
-		if (!syncLogsContainer) return;
+		if (!syncLogsContainer) return false;
 		try {
 			const fd = new FormData();
 			fd.append('action', 'sm_get_sync_logs');
@@ -1424,15 +1594,23 @@
 			const res = await postAjax(fd, 0);
 			if (res && res.success && res.data) {
 				renderSyncLogs(res.data.logs || []);
+				return true;
 			}
-		} catch (e) {}
+			return false;
+		} catch (e) {
+			return false;
+		}
 	}
 
 	if (refreshSyncLogBtn) {
 		refreshSyncLogBtn.addEventListener('click', function () {
 			withButtonBusy(refreshSyncLogBtn, 'در حال بروزرسانی...', async function () {
-				await loadSyncLogs();
-				showToast('success', 'گزارش تراکنش‌های همگام‌سازی به‌روز شد.');
+				const ok = await loadSyncLogs();
+				if (ok) {
+					showToast('success', 'گزارش تراکنش‌های همگام‌سازی به‌روز شد.');
+				} else {
+					showToast('error', 'بروزرسانی گزارش همگام‌سازی ناموفق بود.');
+				}
 			});
 		});
 	}
@@ -1442,13 +1620,19 @@
 				return;
 			}
 			withButtonBusy(clearSyncLogBtn, 'در حال پاک کردن...', async function () {
-				const fd = new FormData();
-				fd.append('action', 'sm_clear_sync_logs');
-				fd.append('nonce', SM_Ajax.nonce);
-				const res = await postAjax(fd, 0);
-				if (res && res.success) {
-					renderSyncLogs([]);
-					showBanner('success', 'لاگ همگام‌سازی پاک شد.');
+				try {
+					const fd = new FormData();
+					fd.append('action', 'sm_clear_sync_logs');
+					fd.append('nonce', SM_Ajax.nonce);
+					const res = await postAjax(fd, 0);
+					if (res && res.success) {
+						renderSyncLogs([]);
+						showBanner('success', 'لاگ همگام‌سازی پاک شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'پاک کردن لاگ همگام‌سازی ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در پاک کردن لاگ همگام‌سازی: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -1476,7 +1660,8 @@
 
 	function updateFailedBadge(count) {
 		const n = Math.max(0, Number(count) || 0);
-		if (failedBadge) failedBadge.textContent = String(n);
+		const badgeEl = document.getElementById('sm-failed-count-badge');
+		if (badgeEl) badgeEl.textContent = String(n);
 		if (clearFailedBtn) clearFailedBtn.style.display = n > 0 ? 'inline-flex' : 'none';
 	}
 
@@ -1541,8 +1726,9 @@
 		if (res && res.success) {
 			itemObj.diff_state = 'synced';
 			itemObj.diff_reason = 'هماهنگ و یکسان';
-			if (res.data && res.data.dest_id) {
-				itemObj.dest_id = res.data.dest_id;
+			const newDestId = (res.data && (res.data.dest_id || (res.data.remote && res.data.remote.dest_id))) || 0;
+			if (newDestId) {
+				itemObj.dest_id = newDestId;
 			}
 			return { ok: true, message: (res.data && res.data.message) ? res.data.message : 'همگام‌سازی شد.' };
 		}
@@ -1584,7 +1770,7 @@
 				const it = itemsList[i];
 				const pct = Math.max(5, Math.round(((i + 1) / itemsList.length) * 100));
 				setProgress(pct);
-				setLog('در حال همگام‌سازی (' + (i + 1) + ' از ' + itemsList.length + '): ' + (it.title || ('#' + it.id)) + ' ...');
+				setLog('در حال همگام‌سازی (' + (i + 1) + ' از ' + itemsList.length + '): ' + (it.title || ('#' + it.id)) + ' ...', false);
 				try {
 					const r = await pushSingleDiffItem(it);
 					if (r.ok) okCount++;
@@ -1607,7 +1793,7 @@
 				showBanner(failCount > 0 ? 'warn' : 'success', label + ' تکمیل شد: ' + okCount + ' مورد موفق' + (failCount > 0 ? ('، ' + failCount + ' مورد ناموفق (در صف خطا ثبت شد).') : '.'));
 			}
 		} catch (err) {
-			showBanner('error', 'خطا در همگام‌سازی دسته‌ای: ' + err.message);
+			showBanner('error', 'خطا در همگام‌سازی دسته‌ای: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 		} finally {
 			setBusy(false);
 		}
@@ -1623,7 +1809,7 @@
 			const filtered = (sec.items || []).filter(function (it) {
 				if (currentDiffFilter !== 'all' && it.diff_state !== currentDiffFilter) return false;
 				if (q) {
-					const hay = ((it.title || '') + ' ' + (it.business_key || '') + ' ' + (it.diff_reason || '') + ' #' + it.id).toLowerCase();
+					const hay = ((it.title || '') + ' ' + (it.business_key || '') + ' ' + (it.diff_reason || '') + ' #' + (it.id || '') + ' #' + (it.dest_id || '')).toLowerCase();
 					if (hay.indexOf(q) === -1) return false;
 				}
 				return true;
@@ -1632,7 +1818,7 @@
 			const det = document.createElement('details');
 			det.className = 'sm-accordion sm-diff-accordion';
 			const pendingInSec = (sec.stats.missing || 0) + (sec.stats.outdated || 0);
-			if (pendingInSec > 0 && filtered.length > 0) {
+			if ((pendingInSec > 0 && filtered.length > 0) || (q && filtered.length > 0)) {
 				det.open = true;
 			}
 
@@ -1668,11 +1854,23 @@
 			bs.className = 'sm-status-pill is-synced';
 			bs.textContent = sec.stats.synced + ' هماهنگ';
 			badgesWrap.appendChild(bs);
+			if (sec.truncated) {
+				const bt = document.createElement('span');
+				bt.className = 'sm-status-pill is-outdated';
+				bt.textContent = 'محدود به سقف اسکن (بررسی اضافی‌ها متوقف)';
+				badgesWrap.appendChild(bt);
+			}
 			sum.appendChild(badgesWrap);
 			det.appendChild(sum);
 
 			const body = document.createElement('div');
 			body.className = 'sm-diff-body';
+			if (sec.truncated) {
+				const truncNote = document.createElement('p');
+				truncNote.style.cssText = 'margin:0 0 10px;font-size:12.5px;color:#b45309;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;padding:8px 10px;';
+				truncNote.textContent = 'این بخش به سقف اسکن رسید؛ برای جلوگیری از حذف اشتباه، بررسی موارد اضافی (Orphan) در این بخش متوقف شده است.';
+				body.appendChild(truncNote);
+			}
 
 			if (pendingInSec > 0) {
 				const secBar = document.createElement('div');
@@ -1682,6 +1880,7 @@
 				secBtn.className = 'sm-btn sm-btn-secondary sm-btn-sm';
 				secBtn.textContent = 'همگام‌سازی همه موارد این بخش (' + pendingInSec + ')';
 				secBtn.addEventListener('click', function () {
+					if (isRunningJob) return;
 					const todo = (sec.items || []).filter(function (x) { return x.diff_state === 'missing' || x.diff_state === 'outdated'; });
 					runBatchDiffSync(todo, 'بخش ' + sec.title);
 				});
@@ -1747,6 +1946,7 @@
 							btnOrph.className = 'sm-btn sm-btn-danger sm-btn-sm';
 							btnOrph.textContent = 'انتقال به زباله‌دان مقصد';
 							btnOrph.addEventListener('click', async function () {
+								if (isRunningJob || btnOrph.disabled) return;
 								if (!window.confirm('آیا مطمئن هستید که رکورد اضافی «' + (it.title || ('#' + it.dest_id)) + '» روی سایت مقصد به زباله‌دان منتقل شود؟')) return;
 								btnOrph.disabled = true;
 								btnOrph.textContent = 'در حال پاکسازی...';
@@ -1775,7 +1975,7 @@
 						btn.className = 'sm-btn ' + (it.diff_state === 'missing' ? 'sm-btn-primary' : 'sm-btn-secondary') + ' sm-btn-sm';
 						btn.textContent = it.diff_state === 'outdated' ? 'یکسان‌سازی' : 'همگام‌سازی';
 						btn.addEventListener('click', async function () {
-							if (btn.disabled) return;
+							if (isRunningJob || btn.disabled) return;
 							btn.disabled = true;
 							const origLabel = btn.textContent;
 							btn.textContent = 'در حال ارسال...';
@@ -1793,7 +1993,7 @@
 							} catch (e) {
 								btn.disabled = false;
 								btn.textContent = origLabel;
-								showBanner('error', 'خطا: ' + e.message);
+								showBanner('error', 'خطا: ' + (e && e.message ? e.message : 'خطای نامشخص'));
 							}
 						});
 						tdAct.appendChild(btn);
@@ -1869,9 +2069,23 @@
 					}
 					renderDiffAccordions();
 					const s = lastDiffReport.summary || {};
-					showBanner('success', 'مقایسه زنده تکمیل شد: ' + (s.total || 0) + ' رکورد بررسی شد (' + (s.missing || 0) + ' ناموجود، ' + (s.outdated || 0) + ' نیازمند یکسان‌سازی، ' + (s.orphans || 0) + ' اضافی در مقصد، ' + (s.synced || 0) + ' هماهنگ).');
+					const truncCount = s.truncated_sections || 0;
+					const summaryMsg = 'مقایسه زنده تکمیل شد: ' + (s.total || 0) + ' رکورد بررسی شد (' + (s.missing || 0) + ' ناموجود، ' + (s.outdated || 0) + ' نیازمند یکسان‌سازی، ' + (s.orphans || 0) + ' اضافی در مقصد، ' + (s.synced || 0) + ' هماهنگ).';
+					if (truncCount > 0) {
+						showBanner('warn', summaryMsg + ' هشدار: ' + truncCount + ' بخش به سقف اسکن رسید و بررسی موارد اضافی در آن بخش‌ها برای امنیت متوقف شد.');
+					} else {
+						showBanner('success', summaryMsg);
+					}
 				} catch (err) {
-					showBanner('error', 'خطا در اسکن مقایسه زنده: ' + err.message);
+					const errMsg = 'خطا در اسکن مقایسه زنده: ' + (err && err.message ? err.message : 'خطای نامشخص');
+					if (diffAccordions) {
+						diffAccordions.innerHTML = '';
+						const pErr = document.createElement('p');
+						pErr.style.cssText = 'margin:0;font-size:13px;color:#b91c1c;';
+						pErr.textContent = errMsg;
+						diffAccordions.appendChild(pErr);
+					}
+					showBanner('error', errMsg);
 				}
 			});
 		});
@@ -1879,20 +2093,29 @@
 
 	if (syncAllDiffBtn) {
 		syncAllDiffBtn.addEventListener('click', function () {
-			if (!lastDiffReport || !lastDiffReport.sections) return;
-			const allTodo = [];
+			if (isRunningJob || !lastDiffReport || !lastDiffReport.sections) return;
 			const termTodo = [];
+			const hierTodo = [];
 			const otherTodo = [];
 			lastDiffReport.sections.forEach(function (sec) {
 				(sec.items || []).forEach(function (it) {
 					if (it.diff_state === 'missing' || it.diff_state === 'outdated') {
-						if (it.entity === 'term') termTodo.push(it);
-						else otherTodo.push(it);
+						if (it.entity === 'term') {
+							termTodo.push(it);
+						} else if (it.entity === 'page' || (it.entity === 'cpt' && it.path_key)) {
+							hierTodo.push(it);
+						} else {
+							otherTodo.push(it);
+						}
 					}
 				});
 			});
-			termTodo.concat(otherTodo).forEach(function (x) { allTodo.push(x); });
-			runBatchDiffSync(allTodo, 'همگام‌سازی سراسری تمام تفاوت‌ها');
+			hierTodo.sort(function (a, b) {
+				const da = String(a.path_key || '').split('/').filter(Boolean).length;
+				const db = String(b.path_key || '').split('/').filter(Boolean).length;
+				return da - db;
+			});
+			runBatchDiffSync(termTodo.concat(hierTodo, otherTodo), 'همگام‌سازی سراسری تمام تفاوت‌ها');
 		});
 	}
 
@@ -1904,8 +2127,10 @@
 			const a = document.createElement('a');
 			a.href = url;
 			a.download = 'site-mover-live-diff-' + Date.now() + '.json';
+			document.body.appendChild(a);
 			a.click();
-			URL.revokeObjectURL(url);
+			document.body.removeChild(a);
+			setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
 		});
 	}
 
@@ -1939,9 +2164,11 @@
 						updateFailedBadge(res.data.remaining || 0);
 						showBanner(res.data.remaining > 0 ? 'warn' : 'success', res.data.message || 'تلاش مجدد انجام شد.');
 						loadSyncLogs();
+					} else {
+						showBanner('error', extractErrorMessage(res, 'تلاش مجدد صف خطا ناموفق بود.'));
 					}
 				} catch (err) {
-					showBanner('error', 'خطا در تلاش مجدد صف خطا: ' + err.message);
+					showBanner('error', 'خطا در تلاش مجدد صف خطا: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -1953,13 +2180,19 @@
 				return;
 			}
 			withButtonBusy(clearFailedBtn, 'در حال پاک کردن...', async function () {
-				const fd = new FormData();
-				fd.append('action', 'sm_clear_failed_sync');
-				fd.append('nonce', SM_Ajax.nonce);
-				const res = await postAjax(fd, 0);
-				if (res && res.success) {
-					updateFailedBadge(0);
-					showBanner('success', 'صف خطا پاک شد.');
+				try {
+					const fd = new FormData();
+					fd.append('action', 'sm_clear_failed_sync');
+					fd.append('nonce', SM_Ajax.nonce);
+					const res = await postAjax(fd, 0);
+					if (res && res.success) {
+						updateFailedBadge(0);
+						showBanner('success', 'صف خطا پاک شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'پاک کردن صف خطا ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در پاک کردن صف خطا: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -1995,6 +2228,24 @@
 			const uCb = exportForm.querySelector('input[name="export_features[]"][value="users"]');
 			if (uCb && uCb.checked && !exportForm.querySelector('input[name="export_roles[]"]:checked')) {
 				showBanner('error', 'چون بخش «کاربران» انتخاب شده است، لطفاً حداقل یک نقش کاربری مجاز را انتخاب کنید.');
+				return false;
+			}
+		}
+		if (step === 4 && exportForm) {
+			const passEl = document.getElementById('sm-export-passphrase');
+			const passVal = passEl ? String(passEl.value || '') : '';
+			if (passVal.length > 0 && passVal.length < 8) {
+				showBanner('error', 'رمز عبور رمزنگاری بسته بکاپ باید خالی باشد یا حداقل ۸ کاراکتر داشته باشد.');
+				if (passEl) passEl.focus();
+				return false;
+			}
+			const dateFromEl = document.getElementById('sm-export-date-from');
+			const dateToEl = document.getElementById('sm-export-date-to');
+			const df = dateFromEl ? String(dateFromEl.value || '').trim() : '';
+			const dt = dateToEl ? String(dateToEl.value || '').trim() : '';
+			if (df && dt && df > dt) {
+				showBanner('error', 'تاریخ شروع بازه استخراج نمی‌تواند بعد از تاریخ پایان باشد.');
+				if (dateFromEl) dateFromEl.focus();
 				return false;
 			}
 		}
@@ -2082,16 +2333,23 @@
 
 	if (wizStepper) {
 		wizStepper.addEventListener('click', function (e) {
+			if (isRunningJob) return;
 			const btn = e.target.closest('.sm-wiz-step');
-			if (!btn) return;
+			if (!btn || btn.disabled) return;
 			goToExportStep(parseInt(btn.getAttribute('data-step'), 10));
 		});
 	}
 	if (wizPrevBtn) {
-		wizPrevBtn.addEventListener('click', function () { goToExportStep(currentExportStep - 1); });
+		wizPrevBtn.addEventListener('click', function () {
+			if (isRunningJob) return;
+			goToExportStep(currentExportStep - 1);
+		});
 	}
 	if (wizNextBtn) {
-		wizNextBtn.addEventListener('click', function () { goToExportStep(currentExportStep + 1); });
+		wizNextBtn.addEventListener('click', function () {
+			if (isRunningJob) return;
+			goToExportStep(currentExportStep + 1);
+		});
 	}
 
 	// Quick Presets in Step 1
@@ -2176,16 +2434,20 @@
 				return;
 			}
 			withButtonBusy(htmlDownloadBtn, 'در حال ساخت گواهی...', async function () {
-				const fd = new FormData();
-				fd.append('action', 'sm_build_html_report');
-				fd.append('nonce', SM_Ajax.nonce);
-				fd.append('report_json', JSON.stringify(lastReportJson));
-				const res = await postAjax(fd, 0);
-				if (res && res.success && res.data && res.data.html) {
-					triggerTextDownload(res.data.filename || 'site-mover-audit.html', res.data.html, 'text/html;charset=utf-8');
-					showToast('success', 'گواهی چاپی ممیزی (HTML) با موفقیت دانلود شد.');
-				} else {
-					showBanner('error', extractErrorMessage(res, 'ساخت گواهی HTML ناموفق بود.'));
+				try {
+					const fd = new FormData();
+					fd.append('action', 'sm_build_html_report');
+					fd.append('nonce', SM_Ajax.nonce);
+					fd.append('report_json', JSON.stringify(lastReportJson));
+					const res = await postAjax(fd, 0);
+					if (res && res.success && res.data && res.data.html) {
+						triggerTextDownload(res.data.filename || 'site-mover-audit.html', res.data.html, 'text/html;charset=utf-8');
+						showToast('success', 'گواهی چاپی ممیزی (HTML) با موفقیت دانلود شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'ساخت گواهی HTML ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در ساخت گواهی HTML: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -2193,21 +2455,25 @@
 
 	// 4. Download 301 Redirects Map (Post-Import or History)
 	async function downloadRedirectsRequest(format, runId, redirectsList) {
-		const fd = new FormData();
-		fd.append('action', 'sm_download_redirects');
-		fd.append('nonce', SM_Ajax.nonce);
-		fd.append('format', format || 'redirection_json');
-		if (runId) {
-			fd.append('run_id', runId);
-		} else if (Array.isArray(redirectsList)) {
-			fd.append('redirects_json', JSON.stringify(redirectsList));
-		}
-		const res = await postAjax(fd, 0);
-		if (res && res.success && res.data && res.data.content) {
-			triggerTextDownload(res.data.filename || 'redirects.json', res.data.content, res.data.mime || 'text/plain;charset=utf-8');
-			showToast('success', 'فایل نقشه ریدایرکت ۳۰۱ (' + (res.data.count || 0) + ' قانون) دانلود شد.');
-		} else {
-			showBanner('error', extractErrorMessage(res, 'دانلود نقشه ریدایرکت ناموفق بود.'));
+		try {
+			const fd = new FormData();
+			fd.append('action', 'sm_download_redirects');
+			fd.append('nonce', SM_Ajax.nonce);
+			fd.append('format', format || 'redirection_json');
+			if (runId) {
+				fd.append('run_id', runId);
+			} else if (Array.isArray(redirectsList)) {
+				fd.append('redirects_json', JSON.stringify(redirectsList));
+			}
+			const res = await postAjax(fd, 0);
+			if (res && res.success && res.data && res.data.content) {
+				triggerTextDownload(res.data.filename || 'redirects.json', res.data.content, res.data.mime || 'text/plain;charset=utf-8');
+				showToast('success', 'فایل نقشه ریدایرکت ۳۰۱ (' + (res.data.count || 0) + ' قانون) دانلود شد.');
+			} else {
+				showBanner('error', extractErrorMessage(res, 'دانلود نقشه ریدایرکت ناموفق بود.'));
+			}
+		} catch (err) {
+			showBanner('error', 'خطا در دانلود نقشه ریدایرکت: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 		}
 	}
 
@@ -2264,7 +2530,11 @@
 			}
 		} catch (e) {}
 	}
-	loadProfilesCache();
+	if (typeof SM_Ajax !== 'undefined' && Array.isArray(SM_Ajax.profiles)) {
+		refreshProfileSelects(SM_Ajax.profiles);
+	} else {
+		loadProfilesCache();
+	}
 
 	if (saveProfileBtn && exportForm) {
 		saveProfileBtn.addEventListener('click', function () {
@@ -2275,18 +2545,22 @@
 				return;
 			}
 			withButtonBusy(saveProfileBtn, 'در حال ذخیره...', async function () {
-				const fd = new FormData(exportForm);
-				fd.append('action', 'sm_save_profile');
-				fd.append('nonce', SM_Ajax.nonce);
-				fd.append('profile_name', pname);
-				const res = await postAjax(fd, 0);
-				if (res && res.success && res.data) {
-					refreshProfileSelects(res.data.profiles || []);
-					if (profileSel && res.data.profile) profileSel.value = res.data.profile.slug;
-					if (profileNameInp) profileNameInp.value = '';
-					showToast('success', 'پروفایل «' + pname + '» با موفقیت ذخیره شد.');
-				} else {
-					showBanner('error', extractErrorMessage(res, 'ذخیره پروفایل ناموفق بود.'));
+				try {
+					const fd = new FormData(exportForm);
+					fd.append('action', 'sm_save_profile');
+					fd.append('nonce', SM_Ajax.nonce);
+					fd.append('profile_name', pname);
+					const res = await postAjax(fd, 0);
+					if (res && res.success && res.data) {
+						refreshProfileSelects(res.data.profiles || []);
+						if (profileSel && res.data.profile) profileSel.value = res.data.profile.slug;
+						if (profileNameInp) profileNameInp.value = '';
+						showToast('success', 'پروفایل «' + pname + '» با موفقیت ذخیره شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'ذخیره پروفایل ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در ذخیره پروفایل: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -2323,6 +2597,26 @@
 			setChk('sm-export-published-only', cfg.export_published_only);
 			setChk('sm-export-empty-terms', cfg.export_empty_terms);
 			setChk('sm-export-anonymize', cfg.anonymize_pii);
+			if (customMetaToggle && metaScannerPanel) {
+				const cmOn = !!cfg.enable_custom_meta;
+				customMetaToggle.checked = cmOn;
+				metaScannerPanel.style.display = cmOn ? 'block' : 'none';
+				if (cmOn) {
+					if (metaScannedOnce) {
+						applyCustomMetaSelections(cfg);
+						pendingProfileMetaConfig = null;
+					} else {
+						pendingProfileMetaConfig = cfg;
+						scanMetaKeys();
+					}
+				} else {
+					pendingProfileMetaConfig = null;
+					if (metaAccordions) {
+						metaAccordions.querySelectorAll('input[type="checkbox"]:not(:disabled)').forEach(function (cb) { cb.checked = false; });
+						metaAccordions.querySelectorAll('.sm-accordion').forEach(function (acc) { updateSectionSelectedBadge(acc); });
+					}
+				}
+			}
 			const osts = cfg.export_order_statuses || [];
 			exportForm.querySelectorAll('input[name="export_order_statuses[]"]').forEach(function (cb) {
 				cb.checked = osts.indexOf(cb.value) !== -1;
@@ -2342,14 +2636,20 @@
 			}
 			if (!window.confirm('آیا از حذف این پروفایل مطمئن هستید؟')) return;
 			withButtonBusy(delProfileBtn, 'حذف...', async function () {
-				const fd = new FormData();
-				fd.append('action', 'sm_delete_profile');
-				fd.append('nonce', SM_Ajax.nonce);
-				fd.append('slug', slug);
-				const res = await postAjax(fd, 0);
-				if (res && res.success && res.data) {
-					refreshProfileSelects(res.data.profiles || []);
-					showToast('success', 'پروفایل با موفقیت حذف شد.');
+				try {
+					const fd = new FormData();
+					fd.append('action', 'sm_delete_profile');
+					fd.append('nonce', SM_Ajax.nonce);
+					fd.append('slug', slug);
+					const res = await postAjax(fd, 0);
+					if (res && res.success && res.data) {
+						refreshProfileSelects(res.data.profiles || []);
+						showToast('success', 'پروفایل با موفقیت حذف شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'حذف پروفایل ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در حذف پروفایل: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -2387,17 +2687,21 @@
 				return;
 			}
 			withButtonBusy(saveTargetBtn, 'در حال ذخیره...', async function () {
-				const fd = new FormData(syncForm);
-				fd.append('action', 'sm_save_sync_target');
-				fd.append('nonce', SM_Ajax.nonce);
-				fd.append('target_label', lbl);
-				const res = await postAjax(fd, 0);
-				if (res && res.success && res.data) {
-					refreshSyncTargetSelect(res.data.targets || [], res.data.target ? res.data.target.id : '');
-					if (syncTargetLbl) syncTargetLbl.value = '';
-					showToast('success', 'مقصد «' + lbl + '» ذخیره شد.');
-				} else {
-					showBanner('error', extractErrorMessage(res, 'ذخیره مقصد ناموفق بود.'));
+				try {
+					const fd = new FormData(syncForm);
+					fd.append('action', 'sm_save_sync_target');
+					fd.append('nonce', SM_Ajax.nonce);
+					fd.append('target_label', lbl);
+					const res = await postAjax(fd, 0);
+					if (res && res.success && res.data) {
+						refreshSyncTargetSelect(res.data.targets || [], res.data.target ? res.data.target.id : '');
+						if (syncTargetLbl) syncTargetLbl.value = '';
+						showToast('success', 'مقصد «' + lbl + '» ذخیره شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'ذخیره مقصد ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در ذخیره مقصد: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -2411,26 +2715,32 @@
 				return;
 			}
 			withButtonBusy(activateTargetBtn, 'در حال سوییچ...', async function () {
-				const fd = new FormData();
-				fd.append('action', 'sm_activate_sync_target');
-				fd.append('nonce', SM_Ajax.nonce);
-				fd.append('target_id', tid);
-				const res = await postAjax(fd, 0);
-				if (res && res.success && res.data && res.data.settings) {
-					const s = res.data.settings;
-					const rInp = document.getElementById('sm-sync-remote-url');
-					if (rInp) rInp.value = s.remote_url || '';
-					if (syncSecretInput) syncSecretInput.value = s.shared_secret || '';
-					const sslCb = syncForm.querySelector('input[name="ssl_verify"]');
-					if (sslCb) sslCb.checked = !!s.ssl_verify;
-					const locCb = syncForm.querySelector('input[name="allow_local_sync"]');
-					if (locCb) locCb.checked = !!s.allow_local_sync;
-					const pubCb = syncForm.querySelector('input[name="published_only"]');
-					if (pubCb) pubCb.checked = !!s.published_only;
-					markSyncDirty(false);
-					showBanner('success', 'اتصال زنده به مقصد «' + (res.data.target ? res.data.target.label : tid) + '» سوییچ و ذخیره شد.');
-				} else {
-					showBanner('error', extractErrorMessage(res, 'سوییچ به مقصد ناموفق بود.'));
+				try {
+					const fd = new FormData();
+					fd.append('action', 'sm_activate_sync_target');
+					fd.append('nonce', SM_Ajax.nonce);
+					fd.append('target_id', tid);
+					const res = await postAjax(fd, 0);
+					if (res && res.success && res.data && res.data.settings) {
+						const s = res.data.settings;
+						const rInp = document.getElementById('sm-sync-remote-url');
+						if (rInp) rInp.value = s.remote_url || '';
+						if (syncSecretInput) syncSecretInput.value = s.shared_secret || '';
+						const sslCb = syncForm.querySelector('input[name="ssl_verify"]');
+						if (sslCb) sslCb.checked = !!s.ssl_verify;
+						const locCb = syncForm.querySelector('input[name="allow_local_sync"]');
+						if (locCb) locCb.checked = !!s.allow_local_sync;
+						const pubCb = syncForm.querySelector('input[name="published_only"]');
+						if (pubCb) pubCb.checked = !!s.published_only;
+						clearDiffResults();
+						updateSyncModeUI();
+						markSyncDirty(false);
+						showBanner('success', 'اتصال زنده به مقصد «' + (res.data.target ? res.data.target.label : tid) + '» سوییچ و ذخیره شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'سوییچ به مقصد ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در سوییچ به مقصد: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -2442,14 +2752,20 @@
 			if (!tid) return;
 			if (!window.confirm('آیا از حذف این پروفایل مقصد مطمئن هستید؟')) return;
 			withButtonBusy(delTargetBtn, 'حذف...', async function () {
-				const fd = new FormData();
-				fd.append('action', 'sm_delete_sync_target');
-				fd.append('nonce', SM_Ajax.nonce);
-				fd.append('target_id', tid);
-				const res = await postAjax(fd, 0);
-				if (res && res.success && res.data) {
-					refreshSyncTargetSelect(res.data.targets || [], '');
-					showToast('success', 'پروفایل مقصد حذف شد.');
+				try {
+					const fd = new FormData();
+					fd.append('action', 'sm_delete_sync_target');
+					fd.append('nonce', SM_Ajax.nonce);
+					fd.append('target_id', tid);
+					const res = await postAjax(fd, 0);
+					if (res && res.success && res.data) {
+						refreshSyncTargetSelect(res.data.targets || [], '');
+						showToast('success', 'پروفایل مقصد حذف شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'حذف پروفایل مقصد ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در حذف پروفایل مقصد: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -2541,17 +2857,21 @@
 						return;
 					}
 					withButtonBusy(btnRb, 'در حال بازگردانی...', async function () {
-						const fd = new FormData();
-						fd.append('action', 'sm_execute_rollback');
-						fd.append('nonce', SM_Ajax.nonce);
-						fd.append('journal_id', row.journal_id);
-						const res = await postAjax(fd, 0);
-						if (res && res.success) {
-							showBanner('success', (res.data && res.data.message) ? res.data.message : 'بازگردانی با موفقیت انجام شد.');
-							setLog(res.data);
-							loadHistory();
-						} else {
-							showBanner('error', extractErrorMessage(res, 'بازگردانی ناموفق بود.'));
+						try {
+							const fd = new FormData();
+							fd.append('action', 'sm_execute_rollback');
+							fd.append('nonce', SM_Ajax.nonce);
+							fd.append('journal_id', row.journal_id);
+							const res = await postAjax(fd, 0);
+							if (res && res.success) {
+								showBanner('success', (res.data && res.data.message) ? res.data.message : 'بازگردانی با موفقیت انجام شد.');
+								setLog(res.data, true);
+								loadHistory();
+							} else {
+								showBanner('error', extractErrorMessage(res, 'بازگردانی ناموفق بود.'));
+							}
+						} catch (err) {
+							showBanner('error', 'خطا در بازگردانی: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 						}
 					});
 				});
@@ -2580,7 +2900,7 @@
 	}
 
 	async function loadHistory() {
-		if (!historyContainer) return;
+		if (!historyContainer) return false;
 		try {
 			const fd = new FormData();
 			fd.append('action', 'sm_get_history');
@@ -2591,16 +2911,24 @@
 				if (schedLastInfo && res.data.schedule && res.data.schedule.last_run_at) {
 					schedLastInfo.textContent = 'آخرین اجرا: ' + res.data.schedule.last_run_at + ' — وضعیت: ' + (res.data.schedule.last_run_status || '') + (res.data.schedule.last_run_file ? (' (' + res.data.schedule.last_run_file + ')') : '');
 				}
+				return true;
 			}
-		} catch (e) {}
+			return false;
+		} catch (e) {
+			return false;
+		}
 	}
 	loadHistory();
 
 	if (refreshHistoryBtn) {
 		refreshHistoryBtn.addEventListener('click', function () {
 			withButtonBusy(refreshHistoryBtn, 'بروزرسانی...', async function () {
-				await loadHistory();
-				showToast('success', 'تاریخچه مهاجرت‌ها به‌روز شد.');
+				const ok = await loadHistory();
+				if (ok) {
+					showToast('success', 'تاریخچه مهاجرت‌ها به‌روز شد.');
+				} else {
+					showToast('error', 'بروزرسانی تاریخچه ناموفق بود.');
+				}
 			});
 		});
 	}
@@ -2609,13 +2937,19 @@
 		clearHistoryBtn.addEventListener('click', function () {
 			if (!window.confirm('آیا از پاک کردن گزارش تاریخچه مهاجرت‌ها مطمئن هستید؟')) return;
 			withButtonBusy(clearHistoryBtn, 'پاک کردن...', async function () {
-				const fd = new FormData();
-				fd.append('action', 'sm_clear_history');
-				fd.append('nonce', SM_Ajax.nonce);
-				const res = await postAjax(fd, 0);
-				if (res && res.success) {
-					renderHistory([], {});
-					showToast('success', 'تاریخچه پاک شد.');
+				try {
+					const fd = new FormData();
+					fd.append('action', 'sm_clear_history');
+					fd.append('nonce', SM_Ajax.nonce);
+					const res = await postAjax(fd, 0);
+					if (res && res.success) {
+						renderHistory([], {});
+						showToast('success', 'تاریخچه پاک شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'پاک کردن تاریخچه ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در پاک کردن تاریخچه: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -2629,14 +2963,18 @@
 		scheduleForm.addEventListener('submit', function (e) {
 			e.preventDefault();
 			withButtonBusy(saveSchedBtn, 'در حال ذخیره...', async function () {
-				const fd = new FormData(scheduleForm);
-				fd.append('action', 'sm_save_schedule_settings');
-				fd.append('nonce', SM_Ajax.nonce);
-				const res = await postAjax(fd, 0);
-				if (res && res.success) {
-					showBanner('success', (res.data && res.data.message) ? res.data.message : 'زمان‌بندی ذخیره شد.');
-				} else {
-					showBanner('error', extractErrorMessage(res, 'ذخیره زمان‌بندی ناموفق بود.'));
+				try {
+					const fd = new FormData(scheduleForm);
+					fd.append('action', 'sm_save_schedule_settings');
+					fd.append('nonce', SM_Ajax.nonce);
+					const res = await postAjax(fd, 0);
+					if (res && res.success) {
+						showBanner('success', (res.data && res.data.message) ? res.data.message : 'زمان‌بندی ذخیره شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'ذخیره زمان‌بندی ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در ذخیره زمان‌بندی: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -2644,16 +2982,20 @@
 	if (runSchedNowBtn) {
 		runSchedNowBtn.addEventListener('click', function () {
 			withButtonBusy(runSchedNowBtn, 'در حال اجرای بکاپ...', async function () {
-				const fd = new FormData();
-				fd.append('action', 'sm_run_scheduled_export_now');
-				fd.append('nonce', SM_Ajax.nonce);
-				const res = await postAjax(fd, 0);
-				if (res && res.success) {
-					showBanner('success', (res.data && res.data.message) ? res.data.message : 'بکاپ زمان‌بندی‌شده اجرا شد.');
-					loadHistory();
-					loadArchives();
-				} else {
-					showBanner('error', extractErrorMessage(res, 'اجرای بکاپ زمان‌بندی‌شده ناموفق بود.'));
+				try {
+					const fd = new FormData();
+					fd.append('action', 'sm_run_scheduled_export_now');
+					fd.append('nonce', SM_Ajax.nonce);
+					const res = await postAjax(fd, 0);
+					if (res && res.success) {
+						showBanner('success', (res.data && res.data.message) ? res.data.message : 'بکاپ زمان‌بندی‌شده اجرا شد.');
+						loadHistory();
+						loadArchives();
+					} else {
+						showBanner('error', extractErrorMessage(res, 'اجرای بکاپ زمان‌بندی‌شده ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در اجرای بکاپ زمان‌بندی‌شده: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -2667,14 +3009,18 @@
 		notifyForm.addEventListener('submit', function (e) {
 			e.preventDefault();
 			withButtonBusy(saveNotifyBtn, 'در حال ذخیره...', async function () {
-				const fd = new FormData(notifyForm);
-				fd.append('action', 'sm_save_notification_settings');
-				fd.append('nonce', SM_Ajax.nonce);
-				const res = await postAjax(fd, 0);
-				if (res && res.success) {
-					showBanner('success', (res.data && res.data.message) ? res.data.message : 'تنظیمات اعلان‌ها ذخیره شد.');
-				} else {
-					showBanner('error', extractErrorMessage(res, 'ذخیره اعلان‌ها ناموفق بود.'));
+				try {
+					const fd = new FormData(notifyForm);
+					fd.append('action', 'sm_save_notification_settings');
+					fd.append('nonce', SM_Ajax.nonce);
+					const res = await postAjax(fd, 0);
+					if (res && res.success) {
+						showBanner('success', (res.data && res.data.message) ? res.data.message : 'تنظیمات اعلان‌ها ذخیره شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'ذخیره اعلان‌ها ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در ذخیره اعلان‌ها: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});
@@ -2682,14 +3028,18 @@
 	if (testNotifyBtn && notifyForm) {
 		testNotifyBtn.addEventListener('click', function () {
 			withButtonBusy(testNotifyBtn, 'در حال ارسال...', async function () {
-				const fd = new FormData(notifyForm);
-				fd.append('action', 'sm_test_notification');
-				fd.append('nonce', SM_Ajax.nonce);
-				const res = await postAjax(fd, 0);
-				if (res && res.success) {
-					showBanner('success', (res.data && res.data.message) ? res.data.message : 'اعلان آزمایشی ارسال شد.');
-				} else {
-					showBanner('error', extractErrorMessage(res, 'ارسال اعلان آزمایشی ناموفق بود.'));
+				try {
+					const fd = new FormData(notifyForm);
+					fd.append('action', 'sm_test_notification');
+					fd.append('nonce', SM_Ajax.nonce);
+					const res = await postAjax(fd, 0);
+					if (res && res.success) {
+						showBanner('success', (res.data && res.data.message) ? res.data.message : 'اعلان آزمایشی ارسال شد.');
+					} else {
+						showBanner('error', extractErrorMessage(res, 'ارسال اعلان آزمایشی ناموفق بود.'));
+					}
+				} catch (err) {
+					showBanner('error', 'خطا در ارسال اعلان آزمایشی: ' + (err && err.message ? err.message : 'خطای نامشخص'));
 				}
 			});
 		});

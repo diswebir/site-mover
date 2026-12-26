@@ -2,7 +2,7 @@
 # This file is distributed under the GPL-2.0-or-later.
 msgid ""
 msgstr ""
-"Project-Id-Version: Site Mover 7.0.0\n"
+"Project-Id-Version: Site Mover 7.0.1\n"
 "Report-Msgid-Bugs-To: https://github.com/diswebir/site-mover\n"
 "POT-Creation-Date: 2026-12-21 09:00+0000\n"
 "MIME-Version: 1.0\n"
@@ -107,7 +107,7 @@ msgid "ناشناس‌سازی اطلاعات حساس مشتریان (PII Anony
 msgstr ""
 
 #: includes/class-sm-admin.php
-msgid "فیلتر بازه زمانی استخراج (اختیاری):"
+msgid "فیلتر بازه زمانی استخراج (اختیاری — برای مهاجرت تدریجی یا سالانه):"
 msgstr ""
 
 #: includes/class-sm-admin.php
@@ -168,4 +168,220 @@ msgstr ""
 
 #: includes/class-sm-admin.php
 msgid "دسترسی غیرمجاز."
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "مبدا"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "مبدا (متوقف موقت)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "مقصد"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "غیرفعال"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "اعمال پروفایل"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "ذخیره تنظیمات فعلی"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "حذف"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "نمایش کلید"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "تولید کلید امن (256-bit)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "کپی کلید"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "ذخیره تنظیمات اتصال زنده"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "تست اتصال و احراز هویت (Ping)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "اسکن و مقایسه زنده دو سایت"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "همگام‌سازی همه تفاوت‌ها"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "تلاش مجدد صف خطا"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "دانلود گزارش (JSON)"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "پاک کردن صف خطا"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "بروزرسانی تاریخچه"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "پاک کردن تاریخچه"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "ذخیره تنظیمات زمان‌بندی"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "اجرای فوری بکاپ زمان‌بندی‌شده"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "ذخیره تنظیمات اعلان‌ها"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "ارسال اعلان آزمایشی"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "دانلود نقشه ریدایرکت ۳۰۱"
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "تنظیمات همگام‌سازی زنده با موفقیت ذخیره شد."
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "تنظیمات زمان‌بندی WP-Cron با موفقیت ذخیره شد."
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "تنظیمات اعلان‌ها با موفقیت ذخیره شد."
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "تاریخچه مهاجرت‌ها پاک شد."
+msgstr ""
+
+#: includes/class-sm-admin.php
+msgid "صف خطای همگام‌سازی پاک شد."
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "کاربران و مشتریان (با فیلتر نقش کاربری)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "حفظ رمزهای عبور هش‌شده مشتریان (ورود بدون ریست رمز)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "موجودی کیف‌پول و دفترکل تراکنش‌های مشتریان"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "محصولات ووکامرس، متغیرها، SKU و محصولات مرتبط"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "دسته‌بندی‌ها، برچسب‌ها و ویژگی‌های سراسری (pa_*)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "مقالات (نوشته‌ها) همراه با دسته‌بندی و برچسب"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "برگه‌ها (Pages) با ساختار والد/فرزند و قالب برگه"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "دیدگاه‌های مقالات و پاسخ‌های تودرتو"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "پست‌تایپ‌های سفارشی (CPT)، تاکسونومی‌ها و متادیتای اختصاصی آن‌ها"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "فهرست‌های ناوبری (Navigation Menus) و جایگاه منوها با بازنگاشت خودکار ID"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "رسانه‌های فقط اصلی (حذف کامل سایزهای برش‌خورده و scaled)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "سفارش‌ها، شماره سفارش اصلی و آمار خرید مشتریان"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "سفارش‌های مشتریان مهمان (Guest Orders)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "کد رهگیری درگاه پرداخت (Authority/RefID) و کد مرسوله پستی"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "یادداشت‌های سفارش (wp_comments از نوع order_note)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "بازپرداخت‌ها و مبالغ مستردشده سفارش‌ها (Refunds)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "دیدگاه‌ها و امتیاز ستاره‌ای محصولات"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "کوپن‌های فعال به همراه سابقه مصرف هر کاربر (_used_by)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "پل متادیتای سئو (Yoast SEO / Rank Math)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "بازنویسی هوشمند لینک‌های داخلی و تصاویر محتوا به دامنه جدید"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "محافظت موجودی انبار (جلوگیری از کسر مجدد موجودی بابت سفارش‌های قدیمی)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "همگام‌سازی شمارنده دسته‌ها، جداول تحلیلی ووکامرس و پیوندهای یکتا"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "تنظیمات تمیز وردپرس و ووکامرس (برگه اصلی، واحد پول، صفحات فروشگاه — بدون دست‌کاری دامنه)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "تولید خودکار نقشه ریدایرکت ۳۰۱ سئو (Redirection / Rank Math / .htaccess / Nginx)"
+msgstr ""
+
+#: includes/class-sm-feature-registry.php
+msgid "اجرای ممیزی و تست جامع کاربران و یکپارچگی ارتباطی"
 msgstr ""

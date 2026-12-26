@@ -46,7 +46,7 @@ class SM_Crypto {
 		$key = hash_pbkdf2( 'sha256', $passphrase, $salt, self::PBKDF2_ITERS, 32, true );
 		$tag = '';
 		$ct  = openssl_encrypt( (string) $plaintext, self::CIPHER, $key, OPENSSL_RAW_DATA, $iv, $tag, self::MAGIC_HEADER );
-		if ( false === $ct || '' === $tag ) {
+		if ( false === $ct || 16 !== strlen( $tag ) ) {
 			return false;
 		}
 		return self::MAGIC_HEADER . base64_encode( $salt . $iv . $tag . $ct );
@@ -84,38 +84,100 @@ class SM_Crypto {
 	}
 
 	/**
+	 * Generate cryptographically strong random bytes or return false (never falls back to uniqid).
+	 */
+	public static function secure_random_hex( $byte_len = 16 ) {
+		$byte_len = max( 16, (int) $byte_len );
+		try {
+			return bin2hex( random_bytes( $byte_len ) );
+		} catch ( Throwable $e ) {
+			if ( function_exists( 'openssl_random_pseudo_bytes' ) ) {
+				$strong = false;
+				$bytes  = openssl_random_pseudo_bytes( $byte_len, $strong );
+				if ( false !== $bytes && true === $strong ) {
+					return bin2hex( $bytes );
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Compute a non-reversible passphrase verification token stored in manifest.json.
 	 */
 	public static function create_passphrase_verifier( $passphrase ) {
-		try {
-			$salt = bin2hex( random_bytes( 16 ) );
-		} catch ( Throwable $e ) {
-			$salt = hash( 'sha256', uniqid( 'sm_salt_', true ) );
+		$salt = self::secure_random_hex( 16 );
+		if ( false === $salt ) {
+			throw new RuntimeException( 'No cryptographically secure random source available.' );
 		}
-		$hash = hash_pbkdf2( 'sha256', (string) $passphrase, $salt, self::PBKDF2_ITERS, 32 );
+		$hash = hash_pbkdf2( 'sha256', (string) $passphrase, $salt, self::PBKDF2_ITERS, 64 );
 		return array(
-			'algo' => 'pbkdf2-sha256',
-			'salt' => $salt,
-			'hash' => $hash,
+			'algo'       => 'pbkdf2-sha256',
+			'iterations' => self::PBKDF2_ITERS,
+			'salt'       => $salt,
+			'hash'       => $hash,
 		);
 	}
 
 	/**
-	 * Verify a passphrase against a manifest verifier block.
+	 * Verify a passphrase against a manifest verifier block (supports legacy 32-hex and new 64-hex verifiers).
 	 */
 	public static function verify_passphrase( $passphrase, $verifier ) {
 		if ( ! is_array( $verifier ) || empty( $verifier['salt'] ) || empty( $verifier['hash'] ) ) {
 			return false;
 		}
-		$calc = hash_pbkdf2( 'sha256', (string) $passphrase, (string) $verifier['salt'], self::PBKDF2_ITERS, 32 );
-		return hash_equals( strtolower( (string) $verifier['hash'] ), strtolower( $calc ) );
+		if ( ! isset( $verifier['algo'] ) || 'pbkdf2-sha256' !== $verifier['algo'] ) {
+			return false;
+		}
+		$expected = strtolower( (string) $verifier['hash'] );
+		$hlen     = strlen( $expected );
+		if ( 32 !== $hlen && 64 !== $hlen ) {
+			return false;
+		}
+		if ( array_key_exists( 'iterations', $verifier ) ) {
+			$raw_iters = (int) $verifier['iterations'];
+			if ( $raw_iters < self::PBKDF2_ITERS || $raw_iters > 2000000 ) {
+				return false;
+			}
+			$iters = $raw_iters;
+		} else {
+			$iters = self::PBKDF2_ITERS;
+		}
+		$calc = hash_pbkdf2( 'sha256', (string) $passphrase, (string) $verifier['salt'], $iters, $hlen );
+		return hash_equals( $expected, strtolower( $calc ) );
+	}
+
+	/** @var string|null Per-process / per-job CSPRNG HMAC key for irreversible anonymization */
+	private static $anon_key = null;
+
+	public static function generate_anonymization_key() {
+		$k = self::secure_random_hex( 32 );
+		if ( false === $k ) {
+			throw new RuntimeException( 'No cryptographically secure random source available for PII anonymizer.' );
+		}
+		return $k;
+	}
+
+	public static function set_anonymization_key( $key ) {
+		$key = trim( (string) $key );
+		if ( strlen( $key ) >= 32 ) {
+			self::$anon_key = $key;
+		}
+	}
+
+	public static function get_anonymization_key() {
+		if ( null === self::$anon_key || strlen( self::$anon_key ) < 32 ) {
+			self::$anon_key = self::generate_anonymization_key();
+		}
+		return self::$anon_key;
 	}
 
 	/**
-	 * Deterministic fake identity generator so anonymized users & their orders stay relationally linked.
+	 * Keyed deterministic fake identity generator so anonymized users & their orders stay relationally linked
+	 * within a job/run without exposing reversible public-salt hashes.
 	 */
 	public static function deterministic_token( $seed ) {
-		return substr( hash( 'sha256', 'sm_anon_v7|' . (string) $seed ), 0, 10 );
+		return substr( hash_hmac( 'sha256', 'sm_anon_v7|' . (string) $seed, self::get_anonymization_key() ), 0, 10 );
 	}
 
 	public static function anonymize_email( $email, $seed = '' ) {
@@ -132,7 +194,8 @@ class SM_Crypto {
 		if ( '' === $key ) {
 			return '';
 		}
-		$num = abs( crc32( 'sm_phone_' . $key ) ) % 90000000;
+		$mac = hash_hmac( 'sha256', 'sm_phone|' . $key, self::get_anonymization_key() );
+		$num = (int) ( hexdec( substr( $mac, 0, 10 ) ) % 90000000 );
 		return '090' . str_pad( (string) $num, 8, '0', STR_PAD_LEFT );
 	}
 
@@ -157,6 +220,9 @@ class SM_Crypto {
 			$u['meta']['first_name'] = 'کاربر';
 			$u['meta']['last_name']  = substr( $tok, 0, 6 );
 			$u['meta']['nickname']   = 'anon_' . $tok;
+			if ( isset( $u['meta']['description'] ) ) {
+				$u['meta']['description'] = '';
+			}
 			foreach ( array( 'billing_first_name', 'shipping_first_name' ) as $k ) {
 				if ( isset( $u['meta'][ $k ] ) ) {
 					$u['meta'][ $k ] = 'کاربر';
@@ -172,7 +238,7 @@ class SM_Crypto {
 					$u['meta'][ $k ] = $anon_mail;
 				}
 			}
-			foreach ( array( 'billing_phone', 'shipping_phone', 'digits_phone', 'digits_phone_no', 'mobile' ) as $k ) {
+			foreach ( array( 'billing_phone', 'shipping_phone', 'digits_phone', 'digits_phone_no', 'mobile', '_sm_normalized_phone' ) as $k ) {
 				if ( isset( $u['meta'][ $k ] ) && '' !== (string) $u['meta'][ $k ] ) {
 					$u['meta'][ $k ] = '' !== $anon_mob ? $anon_mob : self::anonymize_mobile( $u['meta'][ $k ], $seed );
 				}
@@ -180,6 +246,11 @@ class SM_Crypto {
 			foreach ( array( 'billing_address_1', 'billing_address_2', 'shipping_address_1', 'shipping_address_2', 'billing_company', 'shipping_company' ) as $k ) {
 				if ( isset( $u['meta'][ $k ] ) && '' !== (string) $u['meta'][ $k ] ) {
 					$u['meta'][ $k ] = 'آدرس آزمایشی ' . substr( $tok, 0, 4 );
+				}
+			}
+			foreach ( array( 'billing_city', 'shipping_city' ) as $k ) {
+				if ( isset( $u['meta'][ $k ] ) && '' !== (string) $u['meta'][ $k ] ) {
+					$u['meta'][ $k ] = 'شهر آزمایشی';
 				}
 			}
 			foreach ( array( 'billing_postcode', 'shipping_postcode' ) as $k ) {
@@ -204,6 +275,9 @@ class SM_Crypto {
 		$ord['customer_mobile']     = $anon_mob;
 		$ord['customer_ip']         = '192.0.2.1';
 		$ord['customer_user_agent'] = 'SiteMover-Anonymized/7.0';
+		if ( isset( $ord['customer_note'] ) ) {
+			$ord['customer_note'] = '';
+		}
 
 		foreach ( array( 'billing', 'shipping' ) as $addr_key ) {
 			if ( ! empty( $ord[ $addr_key ] ) && is_array( $ord[ $addr_key ] ) ) {
@@ -218,6 +292,9 @@ class SM_Crypto {
 				if ( ! empty( $ord[ $addr_key ]['address_2'] ) ) {
 					$ord[ $addr_key ]['address_2'] = '';
 				}
+				if ( ! empty( $ord[ $addr_key ]['city'] ) ) {
+					$ord[ $addr_key ]['city'] = 'شهر آزمایشی';
+				}
 				if ( ! empty( $ord[ $addr_key ]['postcode'] ) ) {
 					$ord[ $addr_key ]['postcode'] = '1111111111';
 				}
@@ -229,7 +306,57 @@ class SM_Crypto {
 				}
 			}
 		}
+
+		if ( ! empty( $ord['order_notes'] ) && is_array( $ord['order_notes'] ) ) {
+			foreach ( $ord['order_notes'] as &$note ) {
+				if ( ! is_array( $note ) ) {
+					continue;
+				}
+				if ( isset( $note['author'] ) && 'WooCommerce' !== (string) $note['author'] ) {
+					$note['author'] = 'کاربر ' . substr( $tok, 0, 6 );
+				}
+				if ( isset( $note['author_email'] ) && '' !== (string) $note['author_email'] ) {
+					$note['author_email'] = self::anonymize_email( $note['author_email'], $seed );
+				}
+			}
+			unset( $note );
+		}
+
+		if ( ! empty( $ord['order_meta'] ) && is_array( $ord['order_meta'] ) ) {
+			if ( isset( $ord['order_meta']['CardNumber'] ) ) {
+				$ord['order_meta']['CardNumber'] = '****-****-****-0000';
+			}
+			if ( isset( $ord['order_meta']['CardHash'] ) ) {
+				$ord['order_meta']['CardHash'] = '';
+			}
+		}
 		return $ord;
+	}
+
+	public static function anonymize_coupon_record( $cp ) {
+		if ( ! is_array( $cp ) ) {
+			return $cp;
+		}
+		if ( ! empty( $cp['meta']['customer_email'] ) ) {
+			$ce = $cp['meta']['customer_email'];
+			if ( is_array( $ce ) ) {
+				$cp['meta']['customer_email'] = array_map( function ( $e ) {
+					return is_string( $e ) && '' !== trim( $e ) ? self::anonymize_email( $e ) : $e;
+				}, $ce );
+			} elseif ( is_string( $ce ) ) {
+				$parts = array_filter( array_map( 'trim', explode( ',', $ce ) ) );
+				$cp['meta']['customer_email'] = implode( ',', array_map( array( __CLASS__, 'anonymize_email' ), $parts ) );
+			}
+		}
+		if ( ! empty( $cp['used_by'] ) && is_array( $cp['used_by'] ) ) {
+			$cp['used_by'] = array_map( function ( $entry ) {
+				if ( is_string( $entry ) && strpos( $entry, '@' ) !== false ) {
+					return self::anonymize_email( $entry );
+				}
+				return $entry;
+			}, $cp['used_by'] );
+		}
+		return $cp;
 	}
 
 	public static function anonymize_comment_record( $c ) {

@@ -11,8 +11,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class SM_Logger {
 
+	const MAX_MEMORY_ENTRIES = 2000;
+
 	/** @var array */
 	private $entries = array();
+
+	/** @var array Entries not yet successfully persisted to $this->log_file */
+	private $unpersisted = array();
 
 	/** @var string */
 	private $log_file = '';
@@ -33,16 +38,20 @@ class SM_Logger {
 			'context'   => (array) $context,
 		);
 		$this->entries[] = $entry;
+		if ( count( $this->entries ) > self::MAX_MEMORY_ENTRIES ) {
+			$this->entries = array_slice( $this->entries, -self::MAX_MEMORY_ENTRIES );
+		}
 
+		$persisted = false;
 		if ( '' !== $this->log_file ) {
-			$line = sprintf(
-				"[%s] [%s] %s %s\n",
-				$entry['timestamp'],
-				$entry['level'],
-				$entry['message'],
-				! empty( $entry['context'] ) ? wp_json_encode( $entry['context'] ) : ''
-			);
-			@file_put_contents( $this->log_file, $line, FILE_APPEND | LOCK_EX );
+			$line      = SM_Security::safe_json_encode( $entry ) . "\n";
+			$persisted = ( false !== @file_put_contents( $this->log_file, $line, FILE_APPEND | LOCK_EX ) );
+		}
+		if ( ! $persisted ) {
+			$this->unpersisted[] = $entry;
+			if ( count( $this->unpersisted ) > self::MAX_MEMORY_ENTRIES ) {
+				$this->unpersisted = array_slice( $this->unpersisted, -self::MAX_MEMORY_ENTRIES );
+			}
 		}
 	}
 
@@ -69,7 +78,7 @@ class SM_Logger {
 	/**
 	 * Reload persisted entries from runtime log file across multi-step AJAX phases
 	 * without duplicating entries already written to the same file during this request,
-	 * while preserving structured JSON context objects.
+	 * while preserving structured JSON context objects and multi-line messages.
 	 */
 	public function load_log_file( $log_file = '' ) {
 		$path = '' !== (string) $log_file ? (string) $log_file : $this->log_file;
@@ -82,6 +91,19 @@ class SM_Logger {
 		}
 		$loaded = array();
 		foreach ( $lines as $line ) {
+			$trim = ltrim( $line );
+			if ( '' !== $trim && '{' === $trim[0] ) {
+				$j = json_decode( $trim, true );
+				if ( is_array( $j ) && isset( $j['timestamp'], $j['level'], $j['message'] ) ) {
+					$loaded[] = array(
+						'timestamp' => (string) $j['timestamp'],
+						'level'     => (string) $j['level'],
+						'message'   => (string) $j['message'],
+						'context'   => isset( $j['context'] ) && is_array( $j['context'] ) ? $j['context'] : array(),
+					);
+					continue;
+				}
+			}
 			if ( preg_match( '/^\[([^\]]+)\]\s+\[([^\]]+)\]\s+(.*)$/', $line, $m ) ) {
 				$msg = rtrim( $m[3] );
 				$ctx = array();
@@ -100,13 +122,14 @@ class SM_Logger {
 				);
 			}
 		}
-		if ( ! empty( $loaded ) ) {
-			if ( '' !== $this->log_file && SM_Security::normalize_path( $path ) === SM_Security::normalize_path( $this->log_file ) ) {
-				// Current-request entries were already persisted to this exact log file; replace to prevent duplication.
-				$this->entries = $loaded;
-			} else {
-				$this->entries = array_merge( $loaded, $this->entries );
-			}
+		if ( '' !== $this->log_file && SM_Security::normalize_path( $path ) === SM_Security::normalize_path( $this->log_file ) ) {
+			// Preserve any in-memory entries not successfully persisted to this file yet.
+			$this->entries = array_merge( $loaded, $this->unpersisted );
+		} elseif ( ! empty( $loaded ) ) {
+			$this->entries = array_merge( $loaded, $this->entries );
+		}
+		if ( count( $this->entries ) > self::MAX_MEMORY_ENTRIES ) {
+			$this->entries = array_slice( $this->entries, -self::MAX_MEMORY_ENTRIES );
 		}
 	}
 }

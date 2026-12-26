@@ -17,7 +17,7 @@ class SM_Report_Builder {
 	public static function build_printable_html( $report_data ) {
 		$d       = is_array( $report_data ) ? $report_data : array();
 		$site    = function_exists( 'site_url' ) ? (string) site_url() : '';
-		$ver     = defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.0';
+		$ver     = defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1';
 		$date    = gmdate( 'Y-m-d H:i:s' ) . ' UTC';
 		$is_dry  = ! empty( $d['dry_run'] );
 		$is_exp  = isset( $d['manifest'] ) && is_array( $d['manifest'] );
@@ -37,10 +37,35 @@ class SM_Report_Builder {
 		} elseif ( isset( $d['stats'] ) && is_array( $d['stats'] ) ) {
 			foreach ( $d['stats'] as $k => $v ) {
 				if ( is_array( $v ) ) {
-					$c = ( isset( $v['created'] ) ? (int) $v['created'] : 0 );
-					$u = ( isset( $v['updated'] ) ? (int) $v['updated'] : 0 );
-					$s = ( isset( $v['skipped'] ) ? (int) $v['skipped'] : 0 );
-					$counts[ $k ] = sprintf( 'ایجاد: %d | آپدیت: %d | تکراری: %d', $c, $u, $s );
+					if ( 'nav_menus' === $k || ( isset( $v['menus'] ) || isset( $v['items'] ) ) ) {
+						$counts[ $k ] = sprintf(
+							'فهرست: %d | آیتم: %d',
+							isset( $v['menus'] ) ? (int) $v['menus'] : 0,
+							isset( $v['items'] ) ? (int) $v['items'] : 0
+						);
+					} else {
+						$c     = isset( $v['created'] ) ? (int) $v['created'] : 0;
+						$u     = isset( $v['updated'] ) ? (int) $v['updated'] : 0;
+						$s     = isset( $v['skipped'] ) ? (int) $v['skipped'] : 0;
+						$parts = array(
+							sprintf( 'ایجاد: %d', $c ),
+							sprintf( 'آپدیت: %d', $u ),
+							sprintf( 'تکراری: %d', $s ),
+						);
+						if ( isset( $v['variations'] ) ) {
+							$parts[] = sprintf( 'تنوع: %d', (int) $v['variations'] );
+						}
+						if ( isset( $v['terms'] ) ) {
+							$parts[] = sprintf( 'ترم: %d', (int) $v['terms'] );
+						}
+						if ( isset( $v['notes'] ) ) {
+							$parts[] = sprintf( 'یادداشت: %d', (int) $v['notes'] );
+						}
+						if ( isset( $v['refunds'] ) ) {
+							$parts[] = sprintf( 'استرداد: %d', (int) $v['refunds'] );
+						}
+						$counts[ $k ] = implode( ' | ', $parts );
+					}
 				} else {
 					$counts[ $k ] = (string) $v;
 				}
@@ -59,7 +84,7 @@ class SM_Report_Builder {
 			}
 		}
 
-		$json_pretty = $e( SM_Security::safe_json_encode( $d, JSON_PRETTY_PRINT ) );
+		$json_pretty = $e( SM_Security::safe_json_encode( self::redact_sensitive( $d ), JSON_PRETTY_PRINT ) );
 
 		return '<!DOCTYPE html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
 			. '<title>' . $e( $title ) . '</title>'
@@ -89,12 +114,33 @@ class SM_Report_Builder {
 	}
 
 	/**
+	 * Recursively redact sensitive credentials/secrets from audit report payloads.
+	 */
+	private static function redact_sensitive( $data, $depth = 0 ) {
+		if ( $depth > 16 || ! is_array( $data ) ) {
+			return $data;
+		}
+		$secret_keys = array( 'shared_secret', 'encryption_passphrase', 'passphrase', 'user_pass', 'anonymization_key' );
+		$out         = array();
+		foreach ( $data as $k => $v ) {
+			if ( is_string( $k ) && in_array( strtolower( $k ), $secret_keys, true ) && '' !== $v && null !== $v ) {
+				$out[ $k ] = '[REDACTED]';
+			} elseif ( is_array( $v ) ) {
+				$out[ $k ] = self::redact_sensitive( $v, $depth + 1 );
+			} else {
+				$out[ $k ] = $v;
+			}
+		}
+		return $out;
+	}
+
+	/**
 	 * Build a crisp copy-ready plain-text system diagnostics summary for support / DevOps.
 	 */
 	public static function build_diagnostics_text( $health_checks ) {
 		$lines = array(
 			'=== Site Mover System Diagnostics ===',
-			'Plugin Version: ' . ( defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.0' ),
+			'Plugin Version: ' . ( defined( 'SM_VERSION' ) ? SM_VERSION : '7.0.1' ),
 			'Site URL: ' . ( function_exists( 'site_url' ) ? site_url() : 'N/A' ),
 			'Generated At: ' . gmdate( 'Y-m-d H:i:s' ) . ' UTC',
 			'------------------------------------------------',
